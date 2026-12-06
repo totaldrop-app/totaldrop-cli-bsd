@@ -9,10 +9,11 @@
 # TrueNAS CORE & FreeBSD Jail rc.d service script for headless TotalDrop drops.
 # Add to /etc/rc.conf or Jail sysrc:
 #   totaldrop_enable="YES"
-#   totaldrop_user="totaldrop"
-#   totaldrop_inbox="/mnt/tank/totaldrop"
-#   totaldrop_code=""
-#   totaldrop_flags="--yes"
+#   totaldrop_user="_totaldrop"
+#   totaldrop_group="_totaldrop"
+#   totaldrop_inbox="/var/db/totaldrop"
+#   totaldrop_code_file="/var/db/totaldrop/transfer.code"  # mode 0600 or 0400
+#   totaldrop_flags=""  # never pass --yes unless SAS verification is handled out-of-band
 
 . /etc/rc.subr
 
@@ -22,23 +23,74 @@ rcvar="totaldrop_enable"
 load_rc_config $name
 
 : ${totaldrop_enable:="NO"}
-: ${totaldrop_user:="nobody"}
+: ${totaldrop_user:="_totaldrop"}
+: ${totaldrop_group:="_totaldrop"}
 : ${totaldrop_inbox:="/var/db/totaldrop"}
 : ${totaldrop_code:=""}
-: ${totaldrop_flags:="--yes"}
+: ${totaldrop_code_file:=""}
+: ${totaldrop_flags:=""}
 
-pidfile="/var/run/${name}.pid"
+piddir="/var/run/${name}"
+pidfile="${piddir}/${name}.pid"
 procname="/usr/local/bin/totaldrop"
 command="/usr/sbin/daemon"
 start_precmd="${name}_prestart"
+start_cmd="${name}_start"
+
+totaldrop_file_mode()
+{
+	# FreeBSD stat uses -f '%Lp'; GNU stat (used by CI tests on Linux) uses -c '%a'.
+	if stat -f '%Lp' "$1" >/dev/null 2>&1; then
+		stat -f '%Lp' "$1"
+	else
+		stat -c '%a' "$1"
+	fi
+}
 
 totaldrop_prestart()
 {
-	if [ -z "${totaldrop_code}" ]; then
-		err 1 "Set totaldrop_code in rc.conf before starting ${name} in receive mode."
+	if [ -n "${totaldrop_code}" ]; then
+		err 1 "Refusing totaldrop_code in rc.conf: PAKE transfer codes must never be placed in rc.conf or argv (ps auxww leak). Use totaldrop_code_file (mode 0600 or 0400) instead."
 	fi
-	install -d -o "${totaldrop_user}" -m 0750 "${totaldrop_inbox}"
-	command_args="-f -p ${pidfile} -u ${totaldrop_user} ${procname} receive ${totaldrop_flags} --out ${totaldrop_inbox} ${totaldrop_code}"
+	if [ -z "${totaldrop_user}" ] || [ "${totaldrop_user}" = "nobody" ]; then
+		err 1 "Refusing insecure totaldrop_user='${totaldrop_user}': configure a dedicated user such as _totaldrop."
+	fi
+	if [ -z "${totaldrop_group}" ] || [ "${totaldrop_group}" = "nobody" ] || [ "${totaldrop_group}" = "nogroup" ]; then
+		err 1 "Refusing insecure totaldrop_group='${totaldrop_group}': configure a dedicated group such as _totaldrop."
+	fi
+	if [ -z "${totaldrop_code_file}" ]; then
+		err 1 "Set totaldrop_code_file in rc.conf to a 0600 or 0400 regular file containing the one-time transfer code."
+	fi
+	if [ -L "${totaldrop_code_file}" ] || [ ! -f "${totaldrop_code_file}" ]; then
+		err 1 "totaldrop_code_file must be a regular non-symlink file: ${totaldrop_code_file}"
+	fi
+	if [ ! -s "${totaldrop_code_file}" ]; then
+		err 1 "totaldrop_code_file is empty: ${totaldrop_code_file}"
+	fi
+	mode=$(totaldrop_file_mode "${totaldrop_code_file}")
+	case "${mode}" in
+		400|0400|600|0600) ;;
+		*)
+			err 1 "Refusing totaldrop_code_file with mode ${mode}; require strictly 0600 or 0400."
+			;;
+	esac
+	install -d -o "${totaldrop_user}" -g "${totaldrop_group}" -m 0750 "${piddir}"
+	install -d -o "${totaldrop_user}" -g "${totaldrop_group}" -m 0750 "${totaldrop_inbox}"
+}
+
+totaldrop_start()
+{
+	# Pass the transfer code via stdin ("-") from the 0600/0400 file after
+	# dropping privileges so ps(1) never exposes the PAKE code on argv.
+	# shellcheck disable=SC2086
+	"${command}" -p "${pidfile}" -u "${totaldrop_user}" -S -T "${name}" -- \
+		/bin/sh -eu -c '
+			bin=$1
+			inbox=$2
+			code_file=$3
+			shift 3
+			exec "$bin" receive "$@" --out "$inbox" -- - < "$code_file"
+		' _ "${procname}" "${totaldrop_inbox}" "${totaldrop_code_file}" ${totaldrop_flags}
 }
 
 run_rc_command "$1"

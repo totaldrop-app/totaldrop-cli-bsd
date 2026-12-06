@@ -443,6 +443,41 @@ async fn send(
     Ok(())
 }
 
+/// Read the transfer code from the first line of `stdin` when `code == "-"`,
+/// avoiding exposing PAKE transfer codes in process argument lists (`ps auxww`).
+/// Reads byte-by-byte up to a bounded line length so any subsequent confirmation
+/// input on `stdin` remains unread.
+fn read_receive_code(code: String, stdin: &mut impl std::io::Read) -> Result<String, Failure> {
+    if code != "-" {
+        return Ok(code);
+    }
+    const MAX_CODE_LINE: usize = 256;
+    let mut buf = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    loop {
+        match stdin.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if buf.len() >= MAX_CODE_LINE {
+                    return Err(totaldrop_core::Error::Code(
+                        totaldrop_proto::CodeError::BadNameplate,
+                    )
+                    .into());
+                }
+                buf.push(byte[0]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(totaldrop_core::Error::Io(e).into()),
+        }
+    }
+    let raw = String::from_utf8(buf)
+        .map_err(|_| totaldrop_core::Error::Code(totaldrop_proto::CodeError::BadNameplate))?;
+    Ok(raw.trim().to_string())
+}
+
 /// The code as parsed, in its English form, and the line that says it back
 /// before connecting. A pasted code can carry a direction override, so the
 /// terminal may show it in another order than the parser reads; the person
@@ -698,11 +733,23 @@ fn main() -> ExitCode {
             ),
             Err(e) => Ok(Err(e)),
         },
-        Command::Receive { code, out, yes } => run_then_release(
-            &runtime,
-            receive(strings, server(cli.server), route, code, out, yes),
-            totaldrop_core::portmap::released(),
-        ),
+        Command::Receive { code, out, yes } => {
+            // Bind the result before matching so the temporary `StdinLock` is
+            // dropped before `receive()` locks stdin for the offer prompt.
+            let resolved = if code == "-" {
+                read_receive_code(code, &mut std::io::stdin().lock())
+            } else {
+                Ok(code)
+            };
+            match resolved {
+                Ok(code) => run_then_release(
+                    &runtime,
+                    receive(strings, server(cli.server), route, code, out, yes),
+                    totaldrop_core::portmap::released(),
+                ),
+                Err(e) => Ok(Err(e)),
+            }
+        }
     };
     let result = match result {
         Ok(result) => result,
@@ -1098,6 +1145,31 @@ mod tests {
         assert_eq!(
             detail_line(&Error::Cancelled("stopped".into())),
             "  (cancelled by the other side: stopped)"
+        );
+    }
+
+    #[test]
+    fn receive_code_reads_first_line_from_stdin_and_preserves_rest() {
+        let mut cursor = std::io::Cursor::new(b"  7-harbor-rocket\r\ny\n".as_slice());
+        let code = super::read_receive_code("-".into(), &mut cursor).unwrap();
+        assert_eq!(code, "7-harbor-rocket");
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut cursor, &mut rest).unwrap();
+        assert_eq!(rest, "y\n");
+
+        let mut unused = std::io::Cursor::new(b"ignored\n".as_slice());
+        let literal = super::read_receive_code("7-harbor-rocket".into(), &mut unused).unwrap();
+        assert_eq!(literal, "7-harbor-rocket");
+    }
+
+    #[test]
+    fn receive_code_rejects_overlong_and_non_utf8_stdin() {
+        let overlong = vec![b'a'; 300];
+        assert!(super::read_receive_code("-".into(), &mut std::io::Cursor::new(overlong)).is_err());
+
+        let invalid_utf8 = vec![0xff, 0xfe, b'\n'];
+        assert!(
+            super::read_receive_code("-".into(), &mut std::io::Cursor::new(invalid_utf8)).is_err()
         );
     }
 }

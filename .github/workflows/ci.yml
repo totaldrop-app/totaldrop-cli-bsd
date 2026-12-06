@@ -82,6 +82,8 @@ jobs:
           for script in target-*/*.sh; do
             bash -n "$script"
           done
+      - name: Run FreeBSD rc.d and Windows build script hardening tests
+        run: bash tools/test-bsd-windows-hardening.sh
       - name: Verify 9 isolated sub-platform x CPU units & cross-platform packaging parity
         run: |
           python3 tools/verify-subplatforms.py
@@ -169,9 +171,10 @@ jobs:
 
   gate:
     name: CI
-    if: always()
+    if: ${{ !cancelled() }}
     needs: [cli-matrix, bsd-and-riscv-targets, deny, reuse, secrets]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - env:
           NEEDS: ${{ toJSON(needs) }}

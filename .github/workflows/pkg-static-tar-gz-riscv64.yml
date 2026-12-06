@@ -26,10 +26,9 @@ jobs:
   package:
     name: Build & Verify (static-tar-gz / riscv64)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,8 +57,7 @@ jobs:
             ${{ runner.temp }}/dist-static-tar-gz-riscv64/totaldrop-cli-0.3.0-beta.6-riscv64.tar.gz
             ${{ runner.temp }}/dist-static-tar-gz-riscv64/SHA256SUMS
           if-no-files-found: error
-      - name: Attest Sigstore OIDC build provenance on release tags
-        if: startsWith(github.ref, 'refs/tags/cli-static-tar-gz-riscv64-v')
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: ${{ runner.temp }}/dist-static-tar-gz-riscv64/totaldrop-cli-0.3.0-beta.6-riscv64.tar.gz
+      # Sigstore OIDC build provenance attestation is intentionally disabled
+      # while this workflow only packages metadata-only staged tarballs;
+      # re-enable in a dedicated tag-only job once real compiled binaries
+      # are built here.
