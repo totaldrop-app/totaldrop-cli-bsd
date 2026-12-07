@@ -171,7 +171,7 @@ jobs:
 
   gate:
     name: CI
-    if: ${{ !cancelled() }}
+    if: always()
     needs: [cli-matrix, bsd-and-riscv-targets, deny, reuse, secrets]
     runs-on: ubuntu-latest
     timeout-minutes: 5

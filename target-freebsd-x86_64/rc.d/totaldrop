@@ -12,8 +12,13 @@
 #   totaldrop_user="_totaldrop"
 #   totaldrop_group="_totaldrop"
 #   totaldrop_inbox="/var/db/totaldrop"
-#   totaldrop_code_file="/var/db/totaldrop/transfer.code"  # mode 0600 or 0400
-#   totaldrop_flags=""  # never pass --yes unless SAS verification is handled out-of-band
+#   totaldrop_code_file="/var/db/totaldrop/transfer.code"  # owned by totaldrop_user, mode 0600 or 0400
+#   # Headless rc.d binds stdin to totaldrop_code_file (EOF after line 1), so
+#   # receiving unattended requires explicitly accepting offers with --yes.
+#   # Set YES only when the sender and transfer code are verified out-of-band
+#   # (skips interactive SAS and filename confirmation):
+#   totaldrop_accept_offers="YES"
+#   totaldrop_flags=""
 
 . /etc/rc.subr
 
@@ -28,6 +33,7 @@ load_rc_config $name
 : ${totaldrop_inbox:="/var/db/totaldrop"}
 : ${totaldrop_code:=""}
 : ${totaldrop_code_file:=""}
+: ${totaldrop_accept_offers:="NO"}
 : ${totaldrop_flags:=""}
 
 piddir="/var/run/${name}"
@@ -47,10 +53,30 @@ totaldrop_file_mode()
 	fi
 }
 
+totaldrop_file_owner()
+{
+	# FreeBSD stat uses -f '%Su'; GNU stat (used by CI tests on Linux) uses -c '%U'.
+	if stat -f '%Su' "$1" >/dev/null 2>&1; then
+		stat -f '%Su' "$1"
+	else
+		stat -c '%U' "$1"
+	fi
+}
+
+totaldrop_has_yes_flag()
+{
+	for _td_flag in ${totaldrop_flags}; do
+		case "${_td_flag}" in
+			--yes|-y) return 0 ;;
+		esac
+	done
+	return 1
+}
+
 totaldrop_prestart()
 {
 	if [ -n "${totaldrop_code}" ]; then
-		err 1 "Refusing totaldrop_code in rc.conf: PAKE transfer codes must never be placed in rc.conf or argv (ps auxww leak). Use totaldrop_code_file (mode 0600 or 0400) instead."
+		err 1 "Refusing totaldrop_code in rc.conf: PAKE transfer codes must never be placed in rc.conf or argv (ps auxww leak). Use totaldrop_code_file (owned by ${totaldrop_user}, mode 0600 or 0400) instead."
 	fi
 	if [ -z "${totaldrop_user}" ] || [ "${totaldrop_user}" = "nobody" ]; then
 		err 1 "Refusing insecure totaldrop_user='${totaldrop_user}': configure a dedicated user such as _totaldrop."
@@ -59,7 +85,7 @@ totaldrop_prestart()
 		err 1 "Refusing insecure totaldrop_group='${totaldrop_group}': configure a dedicated group such as _totaldrop."
 	fi
 	if [ -z "${totaldrop_code_file}" ]; then
-		err 1 "Set totaldrop_code_file in rc.conf to a 0600 or 0400 regular file containing the one-time transfer code."
+		err 1 "Set totaldrop_code_file in rc.conf to a 0600 or 0400 regular file owned by ${totaldrop_user} containing the one-time transfer code."
 	fi
 	if [ -L "${totaldrop_code_file}" ] || [ ! -f "${totaldrop_code_file}" ]; then
 		err 1 "totaldrop_code_file must be a regular non-symlink file: ${totaldrop_code_file}"
@@ -74,12 +100,35 @@ totaldrop_prestart()
 			err 1 "Refusing totaldrop_code_file with mode ${mode}; require strictly 0600 or 0400."
 			;;
 	esac
+	owner=$(totaldrop_file_owner "${totaldrop_code_file}")
+	if [ "${owner}" != "${totaldrop_user}" ]; then
+		err 1 "Refusing totaldrop_code_file owned by '${owner}'; must be owned by '${totaldrop_user}' so the unprivileged daemon can read it."
+	fi
+	case "${totaldrop_accept_offers}" in
+		[Yy][Ee][Ss]) ;;
+		[Nn][Oo])
+			if ! totaldrop_has_yes_flag; then
+				err 1 "Headless rc.d binds stdin to totaldrop_code_file (EOF after the code line), so interactive offer prompts would decline every transfer. Set totaldrop_accept_offers=\"YES\" in rc.conf after verifying the sender out-of-band (passes --yes and skips interactive SAS confirmation)."
+			fi
+			;;
+		*)
+			err 1 "Invalid totaldrop_accept_offers='${totaldrop_accept_offers}': set YES or NO."
+			;;
+	esac
 	install -d -o "${totaldrop_user}" -g "${totaldrop_group}" -m 0750 "${piddir}"
 	install -d -o "${totaldrop_user}" -g "${totaldrop_group}" -m 0750 "${totaldrop_inbox}"
 }
 
 totaldrop_start()
 {
+	_td_accept_flag=""
+	case "${totaldrop_accept_offers}" in
+		[Yy][Ee][Ss])
+			if ! totaldrop_has_yes_flag; then
+				_td_accept_flag="--yes"
+			fi
+			;;
+	esac
 	# Pass the transfer code via stdin ("-") from the 0600/0400 file after
 	# dropping privileges so ps(1) never exposes the PAKE code on argv.
 	# shellcheck disable=SC2086
@@ -90,7 +139,7 @@ totaldrop_start()
 			code_file=$3
 			shift 3
 			exec "$bin" receive "$@" --out "$inbox" -- - < "$code_file"
-		' _ "${procname}" "${totaldrop_inbox}" "${totaldrop_code_file}" ${totaldrop_flags}
+		' _ "${procname}" "${totaldrop_inbox}" "${totaldrop_code_file}" ${_td_accept_flag} ${totaldrop_flags}
 }
 
 run_rc_command "$1"
