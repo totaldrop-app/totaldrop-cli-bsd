@@ -119,11 +119,33 @@ chmod 0600 "$code_empty"
 code_link="$TMP_DIR/code_link"
 ln -sf "$code_600" "$code_link"
 
+code_setgid="$TMP_DIR/code_setgid"
+printf '7-harbor-rocket\n' >"$code_setgid"
+chmod 2600 "$code_setgid"
+
 TEST_OWNER="$(id -un)"
 TEST_GROUP="$(id -gn)"
 if [ "$TEST_OWNER" = "_totaldrop" ]; then
   fail "test runner user unexpectedly equals _totaldrop"
 fi
+
+# Create a decoy directory with a file literally named '%Lp' and a glob decoy
+# to prove stat() does not confuse format specifiers with filenames and
+# totaldrop_flags does not expand globs.
+DECOY_CWD="$TMP_DIR/decoy-cwd"
+mkdir -p "$DECOY_CWD"
+: >"$DECOY_CWD/%Lp"
+: >"$DECOY_CWD/glob_expanded.txt"
+
+SYMLINK_DIR="$TMP_DIR/symlink-target"
+mkdir -p "$SYMLINK_DIR"
+SYMLINK_PIDDIR="$TMP_DIR/piddir-link"
+ln -s "$SYMLINK_DIR" "$SYMLINK_PIDDIR"
+REAL_PIDDIR="$TMP_DIR/real-piddir"
+mkdir -p "$REAL_PIDDIR"
+ln -s "$TMP_DIR/victim" "$REAL_PIDDIR/totaldrop.pid"
+SYMLINK_INBOX="$TMP_DIR/inbox-link"
+ln -s "$SYMLINK_DIR" "$SYMLINK_INBOX"
 
 for rc_rel in target-freebsd-x86_64/rc.d/totaldrop target-freebsd-arm64/rc.d/totaldrop; do
   rc_path="$REPO_ROOT/$rc_rel"
@@ -155,12 +177,16 @@ for rc_rel in target-freebsd-x86_64/rc.d/totaldrop target-freebsd-arm64/rc.d/tot
   if totaldrop_user="$TEST_OWNER" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_code="7-harbor-rocket" totaldrop_code_file="$code_600" sh "$patched" start 2>/dev/null; then
     fail "$rc_rel accepted totaldrop_code in rc.conf"
   fi
-  if totaldrop_user="nobody" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_code_file="$code_600" sh "$patched" start 2>/dev/null; then
-    fail "$rc_rel accepted totaldrop_user=nobody"
-  fi
-  if totaldrop_user="$TEST_OWNER" totaldrop_group="nogroup" totaldrop_accept_offers="YES" totaldrop_code_file="$code_600" sh "$patched" start 2>/dev/null; then
-    fail "$rc_rel accepted totaldrop_group=nogroup"
-  fi
+  for bad_user in "nobody" "root" "0"; do
+    if totaldrop_user="$bad_user" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_code_file="$code_600" sh "$patched" start 2>/dev/null; then
+      fail "$rc_rel accepted totaldrop_user=$bad_user"
+    fi
+  done
+  for bad_group in "nobody" "nogroup" "root" "wheel" "0"; do
+    if totaldrop_user="$TEST_OWNER" totaldrop_group="$bad_group" totaldrop_accept_offers="YES" totaldrop_code_file="$code_600" sh "$patched" start 2>/dev/null; then
+      fail "$rc_rel accepted totaldrop_group=$bad_group"
+    fi
+  done
   if totaldrop_user="$TEST_OWNER" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_code_file="" sh "$patched" start 2>/dev/null; then
     fail "$rc_rel accepted empty totaldrop_code_file"
   fi
@@ -173,12 +199,29 @@ for rc_rel in target-freebsd-x86_64/rc.d/totaldrop target-freebsd-arm64/rc.d/tot
   if totaldrop_user="$TEST_OWNER" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_code_file="$code_640" sh "$patched" start 2>/dev/null; then
     fail "$rc_rel accepted mode 0640 totaldrop_code_file"
   fi
+  if totaldrop_user="$TEST_OWNER" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_code_file="$code_setgid" sh "$patched" start 2>/dev/null; then
+    fail "$rc_rel accepted mode 2600 (setgid) totaldrop_code_file"
+  fi
   if totaldrop_user="$TEST_OWNER" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_code_file="$code_empty" sh "$patched" start 2>/dev/null; then
     fail "$rc_rel accepted empty totaldrop_code_file"
   fi
   # Owner mismatch (e.g. root-owned 0600 file when daemon runs as _totaldrop) must fail closed
   if totaldrop_user="_totaldrop" totaldrop_group="_totaldrop" totaldrop_accept_offers="YES" totaldrop_code_file="$code_600" sh "$patched" start 2>/dev/null; then
     fail "$rc_rel accepted code file not owned by totaldrop_user"
+  fi
+  # Symlink piddir, pidfile, and totaldrop_inbox must fail closed
+  patched_piddir_link="$TMP_DIR/patched-piddir-link-$(echo "$rc_rel" | tr '/' '_')"
+  sed "s|piddir=\"/var/run/\${name}\"|piddir=\"$SYMLINK_PIDDIR\"|" "$patched" >"$patched_piddir_link"
+  if totaldrop_user="$TEST_OWNER" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_code_file="$code_600" sh "$patched_piddir_link" start 2>/dev/null; then
+    fail "$rc_rel accepted symlink piddir"
+  fi
+  patched_pidfile_link="$TMP_DIR/patched-pidfile-link-$(echo "$rc_rel" | tr '/' '_')"
+  sed "s|piddir=\"/var/run/\${name}\"|piddir=\"$REAL_PIDDIR\"|" "$patched" >"$patched_pidfile_link"
+  if totaldrop_user="$TEST_OWNER" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_code_file="$code_600" sh "$patched_pidfile_link" start 2>/dev/null; then
+    fail "$rc_rel accepted symlink pidfile"
+  fi
+  if totaldrop_user="$TEST_OWNER" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_inbox="$SYMLINK_INBOX" totaldrop_code_file="$code_600" sh "$patched" start 2>/dev/null; then
+    fail "$rc_rel accepted symlink totaldrop_inbox"
   fi
   # Default non-interactive policy (totaldrop_accept_offers=NO without --yes) must fail closed
   if totaldrop_user="$TEST_OWNER" totaldrop_group="$TEST_GROUP" totaldrop_code_file="$code_600" sh "$patched" start 2>/dev/null; then
@@ -194,16 +237,17 @@ for rc_rel in target-freebsd-x86_64/rc.d/totaldrop target-freebsd-arm64/rc.d/tot
   fi
 
   # Positive cases: matching owner + 0600/0400 + explicit totaldrop_accept_offers=YES
+  # Run inside DECOY_CWD containing '%Lp' to verify GNU stat does not misread '%Lp'.
   for valid_code in "$code_600" "$code_400"; do
     : >"$MOCK_INSTALL_LOG"
     : >"$MOCK_DAEMON_LOG"
     : >"$MOCK_ARGV_LOG"
     : >"$MOCK_STDIN_LOG"
     : >"$MOCK_OFFER_LOG"
-    totaldrop_user="$TEST_OWNER" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_code_file="$valid_code" sh "$patched" start
+    (cd "$DECOY_CWD" && totaldrop_user="$TEST_OWNER" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_code_file="$valid_code" sh "$patched" start)
 
-    grep -q -- "-d -o $TEST_OWNER -g $TEST_GROUP -m 0750 /var/run/totaldrop" "$MOCK_INSTALL_LOG" \
-      || fail "$rc_rel did not create /var/run/totaldrop with owner:group 0750"
+    grep -q -- "-d -o root -g wheel -m 0755 /var/run/totaldrop" "$MOCK_INSTALL_LOG" \
+      || fail "$rc_rel must create /var/run/totaldrop owned by root:wheel 0755"
     grep -q -- "-d -o $TEST_OWNER -g $TEST_GROUP -m 0750 /var/db/totaldrop" "$MOCK_INSTALL_LOG" \
       || fail "$rc_rel did not create /var/db/totaldrop with owner:group 0750"
     if grep -q '7-harbor-rocket' "$MOCK_DAEMON_LOG" || grep -q '7-harbor-rocket' "$MOCK_ARGV_LOG"; then
@@ -217,12 +261,13 @@ for rc_rel in target-freebsd-x86_64/rc.d/totaldrop target-freebsd-arm64/rc.d/tot
       || fail "$rc_rel offer was not accepted by mock CLI"
   done
 
-  # Explicit --yes in totaldrop_flags also works without duplicating --yes when combined with YES
+  # Explicit --yes in totaldrop_flags also works without duplicating --yes when combined with YES,
+  # and wildcards in totaldrop_flags must not expand against files in CWD.
   : >"$MOCK_ARGV_LOG"
   : >"$MOCK_OFFER_LOG"
-  totaldrop_user="$TEST_OWNER" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_flags="--yes" totaldrop_code_file="$code_600" sh "$patched" start
-  grep -qx 'receive --yes --out /var/db/totaldrop -- -' "$MOCK_ARGV_LOG" \
-    || fail "$rc_rel duplicated --yes flag: $(cat "$MOCK_ARGV_LOG")"
+  (cd "$DECOY_CWD" && totaldrop_user="$TEST_OWNER" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_flags="--yes --stun *" totaldrop_code_file="$code_600" sh "$patched" start)
+  grep -qx 'receive --yes --stun \* --out /var/db/totaldrop -- -' "$MOCK_ARGV_LOG" \
+    || fail "$rc_rel duplicated --yes or expanded glob in totaldrop_flags: $(cat "$MOCK_ARGV_LOG")"
   grep -qx 'accepted' "$MOCK_OFFER_LOG" \
     || fail "$rc_rel offer was not accepted with totaldrop_flags=--yes"
 
@@ -234,15 +279,18 @@ for win_rel in target-windows-x86_64/build.sh target-windows-arm64/build.sh; do
   win_path="$REPO_ROOT/$win_rel"
   bash -n "$win_path"
 
-  grep -Fq "ARCHIVE_STEM=\"\${ARCHIVE_STEM}\" powershell.exe -NoProfile -Command 'Compress-Archive -LiteralPath \$env:ARCHIVE_STEM -DestinationPath (\$env:ARCHIVE_STEM + \".zip\") -Force'" "$win_path" \
-    || fail "$win_rel must pass ARCHIVE_STEM via \$env:ARCHIVE_STEM inside single-quoted -Command using -LiteralPath"
+  grep -Fq "ARCHIVE_STEM=\"\${ARCHIVE_STEM}\" powershell.exe -NoProfile -NonInteractive -Command '\$ErrorActionPreference = \"Stop\"; Compress-Archive -LiteralPath \$env:ARCHIVE_STEM -DestinationPath (\$env:ARCHIVE_STEM + \".zip\") -Force -ErrorAction Stop'" "$win_path" \
+    || fail "$win_rel must invoke PowerShell with -NonInteractive, \$ErrorActionPreference = \"Stop\", -LiteralPath \$env:ARCHIVE_STEM, and -ErrorAction Stop"
   if grep -Eq 'powershell\.exe.*-Command "' "$win_path"; then
     fail "$win_rel still uses double-quoted PowerShell -Command"
   fi
+  if grep -Fq 'RUSTUP_TOOLCHAIN:-stable' "$win_path"; then
+    fail "$win_rel must not override rust-toolchain.toml with RUSTUP_TOOLCHAIN=stable"
+  fi
 
-  for bad_ver in "0.2.0'; calc.exe; '" '0.2.0$(id)' '../evil' '0.2.0/evil' 'not-a-semver'; do
+  for bad_ver in "0.2.0'; calc.exe; '" '0.2.0$(id)' '../evil' '0.2.0/evil' 'not-a-semver' '01.02.03'; do
     if TOTALDROP_VERSION="$bad_ver" bash "$win_path" >/dev/null 2>&1; then
-      fail "$win_rel accepted malicious TOTALDROP_VERSION=$bad_ver"
+      fail "$win_rel accepted malicious or non-SemVer TOTALDROP_VERSION=$bad_ver"
     fi
   done
 

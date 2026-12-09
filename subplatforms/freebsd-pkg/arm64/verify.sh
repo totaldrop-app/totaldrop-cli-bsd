@@ -26,4 +26,23 @@ ART_DIR="${1:?usage: verify.sh [--check-recipe | <artifact-dir>]}"
 [ -s "$ART_DIR/totaldrop-freebsd-0.3.0-beta.6-arm64.pkg" ] || { echo "empty artifact $ART_DIR/totaldrop-freebsd-0.3.0-beta.6-arm64.pkg" >&2; exit 1; }
 [ -f "$ART_DIR/SHA256SUMS" ] || { echo "missing $ART_DIR/SHA256SUMS" >&2; exit 1; }
 (cd "$ART_DIR" && sha256sum -c SHA256SUMS)
+
+members=$(tar -tzf "$ART_DIR/totaldrop-freebsd-0.3.0-beta.6-arm64.pkg")
+printf '%s\n' "$members" | while IFS= read -r entry; do
+  case "$entry" in
+    /*|..|../*|*/..|*/../*)
+      echo "unsafe path in totaldrop-freebsd-0.3.0-beta.6-arm64.pkg: $entry" >&2
+      exit 1
+      ;;
+  esac
+done
+listing=$(tar -tvzf "$ART_DIR/totaldrop-freebsd-0.3.0-beta.6-arm64.pkg")
+printf '%s\n' "$listing" | while IFS= read -r line; do
+  case "$line" in
+    l*|h*)
+      echo "unsafe link entry in totaldrop-freebsd-0.3.0-beta.6-arm64.pkg: $line" >&2
+      exit 1
+      ;;
+  esac
+done
 echo "artifact verified: $ART_DIR/totaldrop-freebsd-0.3.0-beta.6-arm64.pkg"

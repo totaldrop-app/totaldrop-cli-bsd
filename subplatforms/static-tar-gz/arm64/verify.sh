@@ -30,8 +30,17 @@ ART_DIR="${1:?usage: verify.sh [--check-recipe | <artifact-dir>]}"
 members=$(tar -tzf "$ART_DIR/totaldrop-cli-0.3.0-beta.6-arm64.tar.gz")
 printf '%s\n' "$members" | while IFS= read -r entry; do
   case "$entry" in
-    /*|*../*|..|*/..)
+    /*|..|../*|*/..|*/../*)
       echo "unsafe path in totaldrop-cli-0.3.0-beta.6-arm64.tar.gz: $entry" >&2
+      exit 1
+      ;;
+  esac
+done
+listing=$(tar -tvzf "$ART_DIR/totaldrop-cli-0.3.0-beta.6-arm64.tar.gz")
+printf '%s\n' "$listing" | while IFS= read -r line; do
+  case "$line" in
+    l*|h*)
+      echo "unsafe link entry in totaldrop-cli-0.3.0-beta.6-arm64.tar.gz: $line" >&2
       exit 1
       ;;
   esac

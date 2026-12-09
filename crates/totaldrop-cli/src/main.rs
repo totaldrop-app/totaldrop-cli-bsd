@@ -1163,13 +1163,74 @@ mod tests {
     }
 
     #[test]
-    fn receive_code_rejects_overlong_and_non_utf8_stdin() {
-        let overlong = vec![b'a'; 300];
-        assert!(super::read_receive_code("-".into(), &mut std::io::Cursor::new(overlong)).is_err());
+    fn receive_code_handles_boundaries_eintr_and_specific_errors() {
+        use super::Failure;
+        use totaldrop_proto::CodeError;
 
+        // Empty stdin (0 bytes -> empty trimmed string, which TransferCode::parse rejects later).
+        let empty = super::read_receive_code("-".into(), &mut std::io::empty()).unwrap();
+        assert_eq!(empty, "");
+
+        // Exact MAX_CODE_LINE (256 bytes) succeeds.
+        let mut exact = vec![b'a'; 256];
+        exact.push(b'\n');
+        let got_exact =
+            super::read_receive_code("-".into(), &mut std::io::Cursor::new(exact)).unwrap();
+        assert_eq!(got_exact.len(), 256);
+
+        // One byte over MAX_CODE_LINE (257 bytes) returns BadNameplate.
+        let over_by_one = vec![b'a'; 257];
+        assert!(matches!(
+            super::read_receive_code("-".into(), &mut std::io::Cursor::new(over_by_one)),
+            Err(Failure::Core(Error::Code(CodeError::BadNameplate)))
+        ));
+
+        // Invalid UTF-8 returns BadNameplate.
         let invalid_utf8 = vec![0xff, 0xfe, b'\n'];
-        assert!(
-            super::read_receive_code("-".into(), &mut std::io::Cursor::new(invalid_utf8)).is_err()
+        assert!(matches!(
+            super::read_receive_code("-".into(), &mut std::io::Cursor::new(invalid_utf8)),
+            Err(Failure::Core(Error::Code(CodeError::BadNameplate)))
+        ));
+
+        // Interrupted (EINTR) is retried transparently.
+        struct InterruptedOnce<'a> {
+            interrupted: bool,
+            inner: std::io::Cursor<&'a [u8]>,
+        }
+        impl std::io::Read for InterruptedOnce<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "retry",
+                    ));
+                }
+                self.inner.read(buf)
+            }
+        }
+        let mut flaky = InterruptedOnce {
+            interrupted: false,
+            inner: std::io::Cursor::new(b"7-harbor-rocket\n"),
+        };
+        assert_eq!(
+            super::read_receive_code("-".into(), &mut flaky).unwrap(),
+            "7-harbor-rocket"
         );
+
+        // Non-EINTR I/O error propagates as Failure::Core(Error::Io(_)).
+        struct BrokenPipe;
+        impl std::io::Read for BrokenPipe {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "pipe closed",
+                ))
+            }
+        }
+        assert!(matches!(
+            super::read_receive_code("-".into(), &mut BrokenPipe),
+            Err(Failure::Core(Error::Io(e))) if e.kind() == std::io::ErrorKind::BrokenPipe
+        ));
     }
 }
