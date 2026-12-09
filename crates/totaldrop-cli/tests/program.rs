@@ -274,3 +274,66 @@ async fn no_answer_declines_and_the_sender_is_told() {
     );
     assert!(!dest.join("note.txt").exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receive_reads_code_from_stdin_and_preserves_confirmation_line() {
+    let server = server().await;
+    let src = Scratch::new("stdin-code-src");
+    let file = src.join("secret.txt");
+    std::fs::write(&file, b"via-stdin").unwrap();
+    let dest = Scratch::new("stdin-code-dest");
+
+    let (sender, _stdout, code) = start_send(&server, &file);
+    let mut receiver = totaldrop(&server)
+        .args(["receive", "--out"])
+        .arg(&dest)
+        .args(["--", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = receiver.stdin.take().unwrap();
+    writeln!(stdin, "{code}").unwrap();
+    writeln!(stdin, "yes").unwrap();
+    drop(stdin);
+
+    let (got, sent) = tokio::join!(finish(receiver), finish(sender));
+    assert!(got.status.success(), "receiver: {}", stderr(&got));
+    assert!(sent.status.success(), "sender: {}", stderr(&sent));
+    assert_eq!(
+        std::fs::read(dest.join("secret.txt")).unwrap(),
+        b"via-stdin"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receive_reads_code_from_stdin_with_yes_flag() {
+    let server = server().await;
+    let src = Scratch::new("stdin-yes-src");
+    let file = src.join("headless.txt");
+    std::fs::write(&file, b"unattended").unwrap();
+    let dest = Scratch::new("stdin-yes-dest");
+
+    let (sender, _stdout, code) = start_send(&server, &file);
+    let mut receiver = totaldrop(&server)
+        .args(["receive", "--yes", "--out"])
+        .arg(&dest)
+        .args(["--", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = receiver.stdin.take().unwrap();
+    writeln!(stdin, "{code}").unwrap();
+    drop(stdin);
+
+    let (got, sent) = tokio::join!(finish(receiver), finish(sender));
+    assert!(got.status.success(), "receiver: {}", stderr(&got));
+    assert!(sent.status.success(), "sender: {}", stderr(&sent));
+    assert_eq!(
+        std::fs::read(dest.join("headless.txt")).unwrap(),
+        b"unattended"
+    );
+}

@@ -23,12 +23,21 @@ EXPECTED_PLATFORM = "cli"
 EXPECTED_UNITS = 9
 
 
-def _write_test_tar_gz(tar_path: Path, members: list[tuple[str, bytes]]) -> None:
+def _write_test_tar_gz(
+    tar_path: Path,
+    members: list[tuple[str, bytes]],
+    links: list[tuple[str, int, str]] | None = None,
+) -> None:
     with tarfile.open(tar_path, "w:gz") as tf:
         for name, content in members:
             info = tarfile.TarInfo(name=name)
             info.size = len(content)
             tf.addfile(info, io.BytesIO(content))
+        for name, link_type, target in links or []:
+            info = tarfile.TarInfo(name=name)
+            info.type = link_type
+            info.linkname = target
+            tf.addfile(info)
 
 
 def _write_sha256sums(out_dir: Path, artifact_name: str) -> None:
@@ -99,8 +108,8 @@ def main() -> int:
         subprocess.run(["sh", build_rel, "--check-recipe"], cwd=REPO_ROOT, check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["sh", verify_rel, "--check-recipe"], cwd=REPO_ROOT, check=True, stdout=subprocess.DEVNULL)
 
-        # End-to-end staged archive build + SHA256SUMS & multiline tar-slip checks on portable tar.gz units
-        if fmt in ("tar-gz", "static-tar-gz", "wasm32-simd128", "wasm32-baseline") and shutil.which("tar") and shutil.which("sha256sum"):
+        # End-to-end staged archive build + SHA256SUMS, tar-slip, and link-entry checks on all tar.gz units
+        if fmt in ("tar-gz", "static-tar-gz", "freebsd-pkg", "openbsd-pkg", "wasm32-simd128", "wasm32-baseline") and shutil.which("tar") and shutil.which("sha256sum"):
             artifact_name = data["artifact_name"]
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
@@ -122,7 +131,25 @@ def main() -> int:
                     stdout=subprocess.DEVNULL,
                 )
 
-                for bad_member in ("/etc/passwd", "pkg/../../evil", "pkg/.."):
+                # Benign double-dot inside a normal filename must not trigger false positives
+                benign_dir = tmp_path / "benign-dots"
+                benign_dir.mkdir()
+                _write_test_tar_gz(
+                    benign_dir / artifact_name,
+                    [
+                        ("pkg/LICENSES/GPL-3.0-or-later.txt", b"license\n"),
+                        ("pkg/v1..2/notes..txt", b"ok\n"),
+                    ],
+                )
+                _write_sha256sums(benign_dir, artifact_name)
+                subprocess.run(
+                    ["sh", verify_rel, benign_dir.as_posix()],
+                    cwd=REPO_ROOT,
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                )
+
+                for bad_member in ("/etc/passwd", "..", "../evil", "pkg/../../evil", "pkg/.."):
                     slip_dir = tmp_path / f"slip-{hashlib.sha256(bad_member.encode()).hexdigest()[:8]}"
                     slip_dir.mkdir()
                     _write_test_tar_gz(
@@ -141,11 +168,31 @@ def main() -> int:
                     )
                     assert res.returncode != 0, f"{verify_rel} failed to reject tar-slip member {bad_member!r}"
 
+                for label, link_type, target in (
+                    ("symlink", tarfile.SYMTYPE, "/etc/passwd"),
+                    ("hardlink", tarfile.LNKTYPE, "pkg/LICENSES/GPL-3.0-or-later.txt"),
+                ):
+                    link_dir = tmp_path / f"link-{label}"
+                    link_dir.mkdir()
+                    _write_test_tar_gz(
+                        link_dir / artifact_name,
+                        [("pkg/LICENSES/GPL-3.0-or-later.txt", b"license\n")],
+                        links=[("pkg/escape", link_type, target)],
+                    )
+                    _write_sha256sums(link_dir, artifact_name)
+                    res = subprocess.run(
+                        ["sh", verify_rel, link_dir.as_posix()],
+                        cwd=REPO_ROOT,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    assert res.returncode != 0, f"{verify_rel} failed to reject {label} archive member"
+
                 portable_tested += 1
 
     print(
         f"subplatforms OK ({EXPECTED_REPO}): {len(recipes)}/{EXPECTED_UNITS} isolated units verified "
-        f"(portable archive smoke & tar-slip tests={portable_tested})."
+        f"(portable archive smoke & tar-slip/link tests={portable_tested})."
     )
     return 0
 
