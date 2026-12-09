@@ -25,6 +25,7 @@ jobs:
   cli-matrix:
     name: CLI (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -56,6 +57,7 @@ jobs:
   bsd-and-riscv-targets:
     name: BSD & RISC-V Cross-Targets
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,6 +84,8 @@ jobs:
           for script in target-*/*.sh; do
             bash -n "$script"
           done
+      - name: Run FreeBSD rc.d and Windows build script hardening tests
+        run: bash tools/test-bsd-windows-hardening.sh
       - name: Verify 9 isolated sub-platform x CPU units & cross-platform packaging parity
         run: |
           python3 tools/verify-subplatforms.py
@@ -90,6 +94,7 @@ jobs:
   deny:
     name: Dependencies (cargo-deny)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,6 +106,7 @@ jobs:
   reuse:
     name: Licenses (REUSE)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -116,6 +122,7 @@ jobs:
   secrets:
     name: Secrets
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -172,6 +179,7 @@ jobs:
     if: always()
     needs: [cli-matrix, bsd-and-riscv-targets, deny, reuse, secrets]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - env:
           NEEDS: ${{ toJSON(needs) }}

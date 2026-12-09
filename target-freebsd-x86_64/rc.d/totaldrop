@@ -9,10 +9,16 @@
 # TrueNAS CORE & FreeBSD Jail rc.d service script for headless TotalDrop drops.
 # Add to /etc/rc.conf or Jail sysrc:
 #   totaldrop_enable="YES"
-#   totaldrop_user="totaldrop"
-#   totaldrop_inbox="/mnt/tank/totaldrop"
-#   totaldrop_code=""
-#   totaldrop_flags="--yes"
+#   totaldrop_user="_totaldrop"
+#   totaldrop_group="_totaldrop"
+#   totaldrop_inbox="/var/db/totaldrop"
+#   totaldrop_code_file="/var/db/totaldrop/transfer.code"  # owned by totaldrop_user, mode 0600 or 0400
+#   # Headless rc.d binds stdin to totaldrop_code_file (EOF after line 1), so
+#   # receiving unattended requires explicitly accepting offers with --yes.
+#   # Set YES only when the sender and transfer code are verified out-of-band
+#   # (skips interactive SAS and filename confirmation):
+#   totaldrop_accept_offers="YES"
+#   totaldrop_flags=""
 
 . /etc/rc.subr
 
@@ -22,23 +28,135 @@ rcvar="totaldrop_enable"
 load_rc_config $name
 
 : ${totaldrop_enable:="NO"}
-: ${totaldrop_user:="nobody"}
+: ${totaldrop_user:="_totaldrop"}
+: ${totaldrop_group:="_totaldrop"}
 : ${totaldrop_inbox:="/var/db/totaldrop"}
 : ${totaldrop_code:=""}
-: ${totaldrop_flags:="--yes"}
+: ${totaldrop_code_file:=""}
+: ${totaldrop_accept_offers:="NO"}
+: ${totaldrop_flags:=""}
 
-pidfile="/var/run/${name}.pid"
+piddir="/var/run/${name}"
+pidfile="${piddir}/${name}.pid"
 procname="/usr/local/bin/totaldrop"
 command="/usr/sbin/daemon"
 start_precmd="${name}_prestart"
+start_cmd="${name}_start"
+
+totaldrop_file_mode()
+{
+	# FreeBSD stat uses -f '%Mp%Lp' (special + permission bits); GNU stat uses -c '%a'.
+	if [ "$(uname -s)" = "FreeBSD" ]; then
+		stat -f '%Mp%Lp' -- "$1"
+	else
+		stat -c '%a' -- "$1"
+	fi
+}
+
+totaldrop_file_owner()
+{
+	# FreeBSD stat uses -f '%Su'; GNU stat uses -c '%U'.
+	if [ "$(uname -s)" = "FreeBSD" ]; then
+		stat -f '%Su' -- "$1"
+	else
+		stat -c '%U' -- "$1"
+	fi
+}
+
+totaldrop_has_yes_flag()
+{
+	(
+		set -f
+		# shellcheck disable=SC2086
+		for _td_flag in ${totaldrop_flags}; do
+			case "${_td_flag}" in
+				--yes|-y) exit 0 ;;
+			esac
+		done
+		exit 1
+	)
+}
 
 totaldrop_prestart()
 {
-	if [ -z "${totaldrop_code}" ]; then
-		err 1 "Set totaldrop_code in rc.conf before starting ${name} in receive mode."
+	if [ -n "${totaldrop_code}" ]; then
+		err 1 "Refusing totaldrop_code in rc.conf: PAKE transfer codes must never be placed in rc.conf or argv (ps auxww leak). Use totaldrop_code_file (owned by ${totaldrop_user}, mode 0600 or 0400) instead."
 	fi
-	install -d -o "${totaldrop_user}" -m 0750 "${totaldrop_inbox}"
-	command_args="-f -p ${pidfile} -u ${totaldrop_user} ${procname} receive ${totaldrop_flags} --out ${totaldrop_inbox} ${totaldrop_code}"
+	case "${totaldrop_user}" in
+		""|nobody|root|0)
+			err 1 "Refusing insecure totaldrop_user='${totaldrop_user}': configure a dedicated unprivileged user such as _totaldrop."
+			;;
+	esac
+	case "${totaldrop_group}" in
+		""|nobody|nogroup|root|wheel|0)
+			err 1 "Refusing insecure totaldrop_group='${totaldrop_group}': configure a dedicated unprivileged group such as _totaldrop."
+			;;
+	esac
+	if [ -z "${totaldrop_code_file}" ]; then
+		err 1 "Set totaldrop_code_file in rc.conf to a 0600 or 0400 regular file owned by ${totaldrop_user} containing the one-time transfer code."
+	fi
+	if [ -L "${totaldrop_code_file}" ] || [ ! -f "${totaldrop_code_file}" ]; then
+		err 1 "totaldrop_code_file must be a regular non-symlink file: ${totaldrop_code_file}"
+	fi
+	if [ ! -s "${totaldrop_code_file}" ]; then
+		err 1 "totaldrop_code_file is empty: ${totaldrop_code_file}"
+	fi
+	mode=$(totaldrop_file_mode "${totaldrop_code_file}")
+	case "${mode}" in
+		400|0400|600|0600) ;;
+		*)
+			err 1 "Refusing totaldrop_code_file with mode ${mode}; require strictly 0600 or 0400."
+			;;
+	esac
+	owner=$(totaldrop_file_owner "${totaldrop_code_file}")
+	if [ "${owner}" != "${totaldrop_user}" ]; then
+		err 1 "Refusing totaldrop_code_file owned by '${owner}'; must be owned by '${totaldrop_user}' so the unprivileged daemon can read it."
+	fi
+	case "${totaldrop_accept_offers}" in
+		[Yy][Ee][Ss]) ;;
+		[Nn][Oo])
+			if ! totaldrop_has_yes_flag; then
+				err 1 "Headless rc.d binds stdin to totaldrop_code_file (EOF after the code line), so interactive offer prompts would decline every transfer. Set totaldrop_accept_offers=\"YES\" in rc.conf after verifying the sender out-of-band (passes --yes and skips interactive SAS confirmation)."
+			fi
+			;;
+		*)
+			err 1 "Invalid totaldrop_accept_offers='${totaldrop_accept_offers}': set YES or NO."
+			;;
+	esac
+	# Keep piddir owned by root:wheel so daemon(8)'s pre-drop-privs pidfile
+	# open cannot be redirected by an unprivileged user via symlink swap.
+	[ ! -L "${piddir}" ] || err 1 "Refusing symlink at ${piddir}."
+	install -d -o root -g wheel -m 0755 "${piddir}"
+	[ ! -L "${pidfile}" ] || err 1 "Refusing symlink at ${pidfile}."
+	[ ! -L "${totaldrop_inbox}" ] || err 1 "Refusing symlink at ${totaldrop_inbox}."
+	install -d -o "${totaldrop_user}" -g "${totaldrop_group}" -m 0750 "${totaldrop_inbox}"
+}
+
+totaldrop_start()
+{
+	_td_accept_flag=""
+	case "${totaldrop_accept_offers}" in
+		[Yy][Ee][Ss])
+			if ! totaldrop_has_yes_flag; then
+				_td_accept_flag="--yes"
+			fi
+			;;
+	esac
+	# Pass the transfer code via stdin ("-") from the 0600/0400 file after
+	# dropping privileges so ps(1) never exposes the PAKE code on argv.
+	# Disable pathname expansion while word-splitting totaldrop_flags.
+	(
+		set -f
+		# shellcheck disable=SC2086
+		exec "${command}" -p "${pidfile}" -u "${totaldrop_user}" -S -T "${name}" -- \
+			/bin/sh -eu -c '
+				bin=$1
+				inbox=$2
+				code_file=$3
+				shift 3
+				exec "$bin" receive "$@" --out "$inbox" -- - < "$code_file"
+			' _ "${procname}" "${totaldrop_inbox}" "${totaldrop_code_file}" ${_td_accept_flag} ${totaldrop_flags}
+	)
 }
 
 run_rc_command "$1"

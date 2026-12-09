@@ -28,11 +28,22 @@ ART_DIR="${1:?usage: verify.sh [--check-recipe | <artifact-dir>]}"
 (cd "$ART_DIR" && sha256sum -c SHA256SUMS)
 
 members=$(tar -tzf "$ART_DIR/totaldrop-cli-0.3.0-beta.6-riscv64.tar.gz")
-case "$members" in
-  *../*|/*)
-    echo "unsafe path in totaldrop-cli-0.3.0-beta.6-riscv64.tar.gz" >&2
-    exit 1
-    ;;
-esac
+printf '%s\n' "$members" | while IFS= read -r entry; do
+  case "$entry" in
+    /*|..|../*|*/..|*/../*)
+      echo "unsafe path in totaldrop-cli-0.3.0-beta.6-riscv64.tar.gz: $entry" >&2
+      exit 1
+      ;;
+  esac
+done
+listing=$(tar -tvzf "$ART_DIR/totaldrop-cli-0.3.0-beta.6-riscv64.tar.gz")
+printf '%s\n' "$listing" | while IFS= read -r line; do
+  case "$line" in
+    l*|h*)
+      echo "unsafe link entry in totaldrop-cli-0.3.0-beta.6-riscv64.tar.gz: $line" >&2
+      exit 1
+      ;;
+  esac
+done
 printf '%s\n' "$members" | grep -q 'LICENSES/' || { echo "missing LICENSES/ in totaldrop-cli-0.3.0-beta.6-riscv64.tar.gz" >&2; exit 1; }
 echo "artifact verified: $ART_DIR/totaldrop-cli-0.3.0-beta.6-riscv64.tar.gz"
