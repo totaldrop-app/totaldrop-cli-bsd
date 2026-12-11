@@ -4,7 +4,8 @@
 #
 # Windows ARM64 (`aarch64-pc-windows-msvc`) standalone CLI archive builder (ADR 0015).
 # Links the MSVC C runtime statically (`+crt-static`) so `totaldrop.exe` runs on clean
-# Windows 11 ARM64 machines (Snapdragon X / Surface) without requiring `vcruntime140.dll`.
+# Windows 11 ARM64 machines (all Qualcomm Snapdragon 7c/8cx/SQ/X/X2 and NVIDIA N1/N1X)
+# without requiring `vcruntime140.dll`.
 
 set -euo pipefail
 
@@ -16,7 +17,7 @@ ARCHIVE_STEM="totaldrop-cli-${VERSION}-${TARGET}"
 OUT_DIR="${ROOT_DIR}/dist/${TARGET}"
 
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
-export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
+export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+neon,+aes,+sha2,+crt-static -C control-flow-guard=yes -C link-arg=/GUARD:CF -C link-arg=/DEPENDENTLOADFLAG:0x800 -C link-arg=/DYNAMICBASE -C link-arg=/HIGHENTROPYVA -C link-arg=/NXCOMPAT"
 
 echo "==> Building static-CRT CLI for ${TARGET}"
 rustup target add "${TARGET}"
