@@ -52,6 +52,14 @@ jobs:
         run: |
           cargo run --locked -p totaldrop-cli -- --version
           cargo run --locked -p totaldrop-cli -- --help >/dev/null
+      - name: Build hardened static-CRT Windows x86_64 CLI archive
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: ./target-windows-x86_64/build.sh
+      - name: Build hardened static-CRT Windows ARM64 CLI archive
+        if: matrix.os == 'windows-11-arm'
+        shell: bash
+        run: ./target-windows-arm64/build.sh
 
   bsd-and-riscv-targets:
     name: BSD & RISC-V Cross-Targets
