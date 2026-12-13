@@ -57,10 +57,34 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: bash
         run: ./target-windows-x86_64/build.sh
+      - name: Verify Windows x86_64 PE hardening, static CRT, and RT_MANIFEST
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          py_cmd=python
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            py_cmd=python3
+          fi
+          "$py_cmd" tools/verify-windows-pe.py \
+            --arch x86_64 \
+            --cargo-toml Cargo.toml \
+            dist/x86_64-pc-windows-msvc/totaldrop-cli-*-x86_64-pc-windows-msvc/totaldrop.exe
       - name: Build hardened static-CRT Windows ARM64 CLI archive
         if: matrix.os == 'windows-11-arm'
         shell: bash
         run: ./target-windows-arm64/build.sh
+      - name: Verify Windows ARM64 PE hardening, static CRT, and RT_MANIFEST
+        if: matrix.os == 'windows-11-arm'
+        shell: bash
+        run: |
+          py_cmd=python
+          if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            py_cmd=python3
+          fi
+          "$py_cmd" tools/verify-windows-pe.py \
+            --arch arm64 \
+            --cargo-toml Cargo.toml \
+            dist/aarch64-pc-windows-msvc/totaldrop-cli-*-aarch64-pc-windows-msvc/totaldrop.exe
 
   bsd-and-riscv-targets:
     name: BSD & RISC-V Cross-Targets
@@ -94,10 +118,11 @@ jobs:
           done
       - name: Run FreeBSD rc.d and Windows build script hardening tests
         run: bash tools/test-bsd-windows-hardening.sh
-      - name: Verify 9 isolated sub-platform x CPU units & cross-platform packaging parity
+      - name: Verify 9 isolated sub-platform x CPU units, packaging parity, and Windows PE verifier
         run: |
           python3 tools/verify-subplatforms.py
           python3 tools/verify-cli-bsd-packaging.py
+          python3 tools/verify-windows-pe.py --self-test
 
   deny:
     name: Dependencies (cargo-deny)

@@ -2,17 +2,33 @@
 # SPDX-FileCopyrightText: 2026 The TotalDrop Contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Windows ARM64 (`aarch64-pc-windows-msvc`) standalone CLI archive builder (ADR 0015).
-# Links the MSVC C runtime statically (`+crt-static`) so `totaldrop.exe` runs on clean
-# Windows 11 ARM64 machines (all Qualcomm Snapdragon 7c/8cx/SQ/X/X2 and NVIDIA N1/N1X)
-# without requiring `vcruntime140.dll`.
+# Windows 11 ARM64 (`aarch64-pc-windows-msvc`) standalone CLI archive builder (ADR 0015).
+# Targets the universal Windows 11 ARM64 hardware baseline (`+neon,+aes,+sha2`, matching
+# `totaldrop-core/targets/aarch64.toml` for all Qualcomm Snapdragon 7c/8cx/SQ/X/X2 and
+# NVIDIA N1/N1X SoCs) and links the MSVC C runtime statically (`+crt-static`) so
+# `totaldrop.exe` runs on clean Windows 11 ARM64 machines without requiring `vcruntime140.dll`.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TARGET="aarch64-pc-windows-msvc"
-VERSION="${TOTALDROP_VERSION:-0.2.0-beta.5}"
+DEFAULT_VERSION="$(awk '
+  { gsub(/\r$/, "") }
+  /^\[workspace\.package\]/ { in_section = 1; next }
+  /^\[/ { in_section = 0 }
+  in_section && /^version[[:space:]]*=[[:space:]]*"/ {
+    sub(/^[^"]*"/, "")
+    sub(/".*$/, "")
+    print
+    exit
+  }
+' "${ROOT_DIR}/Cargo.toml")"
+if [ -z "${DEFAULT_VERSION}" ]; then
+  echo "error: failed to read workspace.package.version from ${ROOT_DIR}/Cargo.toml" >&2
+  exit 1
+fi
+VERSION="${TOTALDROP_VERSION:-${DEFAULT_VERSION}}"
 SEMVER_PRE_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
 SEMVER_RE="^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-${SEMVER_PRE_ID}(\.${SEMVER_PRE_ID})*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
 if [[ ! "${VERSION}" =~ ${SEMVER_RE} ]]; then

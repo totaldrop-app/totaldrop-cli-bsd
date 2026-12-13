@@ -1,21 +1,66 @@
 // SPDX-FileCopyrightText: 2026 The TotalDrop Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Embeds application manifest on Windows containing SegmentHeap, UTF-8,
-//! asInvoker execution level, and Windows 10/11 compatibility GUID.
+//! Embeds a Windows 11 application manifest containing SegmentHeap, UTF-8,
+//! longPathAware, PerMonitorV2, asInvoker execution level, and the shared
+//! Windows 10/11 compatibility GUID.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const MANIFEST_CONTENT: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+fn parse_u16_component(raw: Option<&str>, label: &str, full_version: &str) -> Result<u16, String> {
+    let token = raw.ok_or_else(|| format!("missing {label} component in {full_version:?}"))?;
+    token
+        .parse::<u16>()
+        .map_err(|err| format!("invalid {label} component {token:?} in {full_version:?}: {err}"))
+}
+
+/// Converts a Cargo SemVer string (e.g. `0.2.0-beta.5`, `0.2.0`, `1.2.3-rc.1+meta`)
+/// into a 4-part Win32 `assemblyIdentity` version (`MAJOR.MINOR.PATCH.REV`, each `u16`).
+///
+/// If a prerelease suffix contains dot-separated numeric identifiers, the last
+/// numeric identifier is used as the 4th component (clamped to `u16::MAX`);
+/// non-numeric prereleases and stable releases map to `0`.
+fn cargo_version_to_win32_four_part(pkg_version: &str) -> Result<String, String> {
+    let without_build = pkg_version.split('+').next().unwrap_or("");
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+
+    let mut core_parts = core.split('.');
+    let major = parse_u16_component(core_parts.next(), "major", pkg_version)?;
+    let minor = parse_u16_component(core_parts.next(), "minor", pkg_version)?;
+    let patch = parse_u16_component(core_parts.next(), "patch", pkg_version)?;
+    if core_parts.next().is_some() {
+        return Err(format!(
+            "unexpected extra numeric component in CARGO_PKG_VERSION {pkg_version:?}"
+        ));
+    }
+
+    let revision: u16 = prerelease
+        .and_then(|pre| {
+            pre.split('.')
+                .rev()
+                .find_map(|tok| tok.parse::<u64>().ok())
+                .map(|val| u16::try_from(val).unwrap_or(u16::MAX))
+        })
+        .unwrap_or(0);
+
+    Ok(format!("{major}.{minor}.{patch}.{revision}"))
+}
+
+fn render_manifest(win32_version: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="0.2.0.5" name="TotalDrop.CLI" type="win32" />
+  <assemblyIdentity version="{win32_version}" name="TotalDrop.CLI" type="win32" />
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
-      <!-- Windows 10 and Windows 11 -->
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+      <!-- Windows 11 (Microsoft uses the same supportedOS GUID for Windows 10 and Windows 11) -->
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}" />
     </application>
   </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
@@ -34,10 +79,13 @@ const MANIFEST_CONTENT: &str = r#"<?xml version="1.0" encoding="utf-8"?>
     </security>
   </trustInfo>
 </assembly>
-"#;
+"#
+    )
+}
 
 fn main() -> ExitCode {
     println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-env-changed=CARGO_PKG_VERSION");
     println!("cargo::rerun-if-env-changed=WindowsSdkDir");
     println!("cargo::rerun-if-env-changed=WindowsSDKVersion");
     println!("cargo::rerun-if-env-changed=NUGET_PACKAGES");
@@ -46,13 +94,34 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_env != "msvc" {
+        println!(
+            "cargo::warning=Skipping MSVC Windows manifest embedding for non-MSVC target environment '{target_env}'; MSVC link.exe flags (/MANIFEST:EMBED) are only emitted for *-pc-windows-msvc targets."
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let Ok(pkg_version) = env::var("CARGO_PKG_VERSION") else {
+        println!("cargo::error=CARGO_PKG_VERSION is not set");
+        return ExitCode::FAILURE;
+    };
+    let win32_version = match cargo_version_to_win32_four_part(&pkg_version) {
+        Ok(ver) => ver,
+        Err(err) => {
+            println!("cargo::error=Failed to derive Win32 manifest version: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let Ok(out_dir) = env::var("OUT_DIR").map(PathBuf::from) else {
         println!("cargo::error=OUT_DIR is not set");
         return ExitCode::FAILURE;
     };
 
     let manifest_path = out_dir.join("totaldrop.exe.manifest");
-    if let Err(err) = fs::write(&manifest_path, MANIFEST_CONTENT) {
+    let manifest_content = render_manifest(&win32_version);
+    if let Err(err) = fs::write(&manifest_path, manifest_content) {
         println!("cargo::error=Failed to write manifest: {err}");
         return ExitCode::FAILURE;
     }
@@ -81,13 +150,27 @@ fn main() -> ExitCode {
                 println!("cargo::rustc-link-arg-bin=totaldrop={}", res_path.display());
                 return ExitCode::SUCCESS;
             }
-            _ => {
-                // Fall back to MSVC linker manifest embedding args
+            Ok(exit) => {
+                println!(
+                    "cargo::warning=Windows resource compiler ({}) exited with {exit} or did not produce {}; falling back to MSVC /MANIFEST:EMBED",
+                    rc_exe.display(),
+                    res_path.display()
+                );
+            }
+            Err(err) => {
+                println!(
+                    "cargo::warning=Failed to execute Windows resource compiler ({}): {err}; falling back to MSVC /MANIFEST:EMBED",
+                    rc_exe.display()
+                );
             }
         }
+    } else {
+        println!(
+            "cargo::warning=Windows resource compiler (rc.exe) was not found; falling back to MSVC /MANIFEST:EMBED"
+        );
     }
 
-    // Linker flags fallback for MSVC link.exe
+    // Linker flags fallback strictly for MSVC link.exe (CARGO_CFG_TARGET_ENV == "msvc").
     println!("cargo::rustc-link-arg-bin=totaldrop=/MANIFEST:EMBED");
     println!(
         "cargo::rustc-link-arg-bin=totaldrop=/MANIFESTINPUT:{}",
