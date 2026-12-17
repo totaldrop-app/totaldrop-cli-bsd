@@ -3,10 +3,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Windows 11 ARM64 (`aarch64-pc-windows-msvc`) standalone CLI archive builder (ADR 0015).
-# Targets the universal Windows 11 ARM64 hardware baseline (`+neon,+aes,+sha2`, matching
-# `totaldrop-core/targets/aarch64.toml` for all Qualcomm Snapdragon 7c/8cx/SQ/X/X2 and
-# NVIDIA N1/N1X SoCs) and links the MSVC C runtime statically (`+crt-static`) so
-# `totaldrop.exe` runs on clean Windows 11 ARM64 machines without requiring `vcruntime140.dll`.
+# Targets the portable ARMv8.0 baseline (`+neon,+crt-static`) with MSVC CFG/ASLR/DEP
+# hardening so `totaldrop.exe` runs on clean Windows 11 ARM64 machines without requiring
+# `vcruntime140.dll`. Cryptographic crates (`ring`, RustCrypto) detect ARMv8 AES / SHA2
+# extensions at runtime rather than requiring static `+aes,+sha2`.
 
 set -euo pipefail
 

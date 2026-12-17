@@ -44,8 +44,11 @@ fn cargo_version_to_win32_four_part(pkg_version: &str) -> Result<String, String>
         .and_then(|pre| {
             pre.split('.')
                 .rev()
-                .find_map(|tok| tok.parse::<u64>().ok())
-                .map(|val| u16::try_from(val).unwrap_or(u16::MAX))
+                .find(|tok| !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()))
+                .map(|tok| {
+                    tok.parse::<u64>()
+                        .map_or(u16::MAX, |val| u16::try_from(val).unwrap_or(u16::MAX))
+                })
         })
         .unwrap_or(0);
 
@@ -291,16 +294,6 @@ fn locate_rc_exe() -> Option<PathBuf> {
                 if let Some(found) = find_rc_under_versioned_bin(&pkg.join("bin"), &arches) {
                     return Some(found);
                 }
-            }
-        }
-    }
-
-    // 4. Ambient PATH fallback.
-    if let Ok(path_env) = env::var("PATH") {
-        for dir in env::split_paths(&path_env) {
-            let candidate = dir.join("rc.exe");
-            if candidate.is_file() {
-                return Some(candidate);
             }
         }
     }

@@ -42,9 +42,19 @@ IMAGE_DLLCHARACTERISTICS_GUARD_CF = 0x4000
 IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS = 20
 IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT = 0x0001
 LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x0800
+IMAGE_GUARD_CF_INSTRUMENTED = 0x0000_0100
+IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT = 0x0000_0400
 
 RT_MANIFEST = 24
 WIN10_11_SUPPORTED_OS_GUID = "{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"
+
+NS_ASM_V1 = "urn:schemas-microsoft-com:asm.v1"
+NS_ASM_V2 = "urn:schemas-microsoft-com:asm.v2"
+NS_ASM_V3 = "urn:schemas-microsoft-com:asm.v3"
+NS_COMPAT_V1 = "urn:schemas-microsoft-com:compatibility.v1"
+NS_SMI_2016 = "http://schemas.microsoft.com/SMI/2016/WindowsSettings"
+NS_SMI_2019 = "http://schemas.microsoft.com/SMI/2019/WindowsSettings"
+NS_SMI_2020 = "http://schemas.microsoft.com/SMI/2020/WindowsSettings"
 
 FORBIDDEN_CRT_PREFIXES: tuple[str, ...] = (
     "vcruntime140",
@@ -177,14 +187,25 @@ def parse_pe32_plus(path: Path) -> dict[str, Any]:
                 if val_off is not None and val_off + 4 <= len(data):
                     ex_dll_chars = struct.unpack_from("<I", data, val_off)[0]
 
-    # Load Config Directory (DataDirectory[10]) -> DependentLoadFlags @ +0x4E
+    # Load Config Directory (DataDirectory[10]):
+    #   +0x4E: DependentLoadFlags (WORD)
+    #   +0x80: GuardCFFunctionTable (ULONGLONG)
+    #   +0x88: GuardCFFunctionCount (ULONGLONG)
+    #   +0x90: GuardFlags (DWORD)
     dependent_load_flags: int | None = None
+    guard_cf_function_table: int | None = None
+    guard_cf_function_count: int | None = None
+    guard_flags: int | None = None
     lc_rva, lc_size = data_dir(10)
     lc_off = rva_to_off(lc_rva) if lc_size > 0 else None
     if lc_off is not None and lc_off + 4 <= len(data):
         lc_struct_size = struct.unpack_from("<I", data, lc_off)[0]
         if lc_struct_size >= 0x50 and lc_off + 0x50 <= len(data):
             dependent_load_flags = struct.unpack_from("<H", data, lc_off + 0x4E)[0]
+        if lc_struct_size >= 0x94 and lc_off + 0x94 <= len(data):
+            guard_cf_function_table = struct.unpack_from("<Q", data, lc_off + 0x80)[0]
+            guard_cf_function_count = struct.unpack_from("<Q", data, lc_off + 0x88)[0]
+            guard_flags = struct.unpack_from("<I", data, lc_off + 0x90)[0]
 
     # Import Directory (DataDirectory[1])
     imports: list[str] = []
@@ -258,18 +279,21 @@ def parse_pe32_plus(path: Path) -> dict[str, Any]:
         "dll_chars": dll_chars,
         "ex_dll_chars": ex_dll_chars,
         "dependent_load_flags": dependent_load_flags,
+        "guard_cf_function_table": guard_cf_function_table,
+        "guard_cf_function_count": guard_cf_function_count,
+        "guard_flags": guard_flags,
         "imports": imports,
         "delay_imports": delay_imports,
         "manifests": manifests,
     }
 
 
-def _local_name(tag: str) -> str:
-    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+def _qn(namespace: str, local: str) -> str:
+    return f"{{{namespace}}}{local}"
 
 
 def verify_manifest_xml(raw_manifest: bytes, expected_version: str | None) -> list[str]:
-    """Validate the embedded Win32 application manifest XML."""
+    """Validate the embedded Win32 application manifest XML with namespace-qualified paths."""
     errors: list[str] = []
     try:
         text = raw_manifest.rstrip(b"\x00").decode("utf-8-sig")
@@ -277,12 +301,13 @@ def verify_manifest_xml(raw_manifest: bytes, expected_version: str | None) -> li
     except (UnicodeDecodeError, ET.ParseError) as exc:
         return [f"invalid RT_MANIFEST XML: {exc}"]
 
-    if _local_name(root.tag) != "assembly":
-        errors.append(f"RT_MANIFEST root element must be <assembly>, got {root.tag!r}")
+    expected_root = _qn(NS_ASM_V1, "assembly")
+    if root.tag != expected_root:
+        errors.append(f"RT_MANIFEST root element must be {expected_root!r}, got {root.tag!r}")
 
-    identity_el = next((el for el in root.iter() if _local_name(el.tag) == "assemblyIdentity"), None)
+    identity_el = root.find(_qn(NS_ASM_V1, "assemblyIdentity"))
     if identity_el is None:
-        errors.append("RT_MANIFEST missing <assemblyIdentity>")
+        errors.append(f"RT_MANIFEST missing <assemblyIdentity> in {NS_ASM_V1}")
     else:
         if identity_el.attrib.get("name") != "TotalDrop.CLI":
             errors.append(f"assemblyIdentity name={identity_el.attrib.get('name')!r}, expected 'TotalDrop.CLI'")
@@ -294,29 +319,51 @@ def verify_manifest_xml(raw_manifest: bytes, expected_version: str | None) -> li
 
     supported_ids = {
         el.attrib.get("Id", "").lower()
-        for el in root.iter()
-        if _local_name(el.tag) == "supportedOS"
+        for el in root.findall(
+            f"{_qn(NS_COMPAT_V1, 'compatibility')}/{_qn(NS_COMPAT_V1, 'application')}/{_qn(NS_COMPAT_V1, 'supportedOS')}"
+        )
     }
     if WIN10_11_SUPPORTED_OS_GUID not in supported_ids:
-        errors.append(f"RT_MANIFEST missing <supportedOS Id='{WIN10_11_SUPPORTED_OS_GUID}'/>")
+        errors.append(
+            f"RT_MANIFEST missing <supportedOS Id='{WIN10_11_SUPPORTED_OS_GUID}'/> under compatibility.v1"
+        )
 
-    def _find_text(local: str) -> str | None:
-        el = next((e for e in root.iter() if _local_name(e.tag) == local), None)
-        return (el.text or "").strip() if el is not None else None
+    settings_blocks = root.findall(
+        f"{_qn(NS_ASM_V3, 'application')}/{_qn(NS_ASM_V3, 'windowsSettings')}"
+    )
 
-    for tag, expected_val in (
-        ("activeCodePage", "UTF-8"),
-        ("heapType", "SegmentHeap"),
-        ("longPathAware", "true"),
-        ("dpiAwareness", "PerMonitorV2"),
+    def _find_windows_setting(ns: str, local: str) -> str | None:
+        target = _qn(ns, local)
+        for block in settings_blocks:
+            el = block.find(target)
+            if el is not None:
+                return (el.text or "").strip()
+        return None
+
+    for ns, tag, expected_val in (
+        (NS_SMI_2019, "activeCodePage", "UTF-8"),
+        (NS_SMI_2020, "heapType", "SegmentHeap"),
+        (NS_SMI_2016, "longPathAware", "true"),
+        (NS_SMI_2016, "dpiAwareness", "PerMonitorV2"),
     ):
-        actual = _find_text(tag)
+        actual = _find_windows_setting(ns, tag)
         if actual != expected_val:
-            errors.append(f"RT_MANIFEST <{tag}>={actual!r}, expected {expected_val!r}")
+            errors.append(
+                f"RT_MANIFEST <{tag}> (ns={ns} under asm.v3:application/windowsSettings)={actual!r}, expected {expected_val!r}"
+            )
 
-    exec_el = next((el for el in root.iter() if _local_name(el.tag) == "requestedExecutionLevel"), None)
+    exec_el = None
+    for trust_ns in (NS_ASM_V2, NS_ASM_V3):
+        for priv_ns in (NS_ASM_V3, NS_ASM_V2):
+            exec_el = root.find(
+                f"{_qn(trust_ns, 'trustInfo')}/{_qn(trust_ns, 'security')}/{_qn(priv_ns, 'requestedPrivileges')}/{_qn(priv_ns, 'requestedExecutionLevel')}"
+            )
+            if exec_el is not None:
+                break
+        if exec_el is not None:
+            break
     if exec_el is None:
-        errors.append("RT_MANIFEST missing <requestedExecutionLevel>")
+        errors.append("RT_MANIFEST missing <requestedExecutionLevel> under trustInfo/security/requestedPrivileges")
     else:
         if exec_el.attrib.get("level") != "asInvoker":
             errors.append(f"requestedExecutionLevel level={exec_el.attrib.get('level')!r}, expected 'asInvoker'")
@@ -362,6 +409,25 @@ def verify_pe_executable(
             f"DependentLoadFlags ({dep_flags:#06x}) missing LOAD_LIBRARY_SEARCH_SYSTEM32 (0x0800)"
         )
 
+    guard_flags = info["guard_flags"]
+    guard_table = info["guard_cf_function_table"]
+    guard_count = info["guard_cf_function_count"]
+    if guard_flags is None or guard_table is None or guard_count is None:
+        errors.append("Load Config Directory missing or too small for CFG GuardFlags/GuardCFFunctionTable")
+    else:
+        if (guard_flags & IMAGE_GUARD_CF_INSTRUMENTED) == 0:
+            errors.append(
+                f"Load Config GuardFlags ({guard_flags:#010x}) missing IMAGE_GUARD_CF_INSTRUMENTED (0x0100)"
+            )
+        if (guard_flags & IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT) == 0:
+            errors.append(
+                f"Load Config GuardFlags ({guard_flags:#010x}) missing IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT (0x0400)"
+            )
+        if guard_table == 0 or guard_count == 0:
+            errors.append(
+                f"Load Config GuardCFFunctionTable ({guard_table:#x}, count={guard_count}) is empty"
+            )
+
     if arch == "x86_64":
         if (info["ex_dll_chars"] & IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT) == 0:
             errors.append(
@@ -395,6 +461,10 @@ def _build_synthetic_pe(
         | IMAGE_DLLCHARACTERISTICS_GUARD_CF
     ),
     dependent_load_flags: int = LOAD_LIBRARY_SEARCH_SYSTEM32,
+    guard_flags: int = IMAGE_GUARD_CF_INSTRUMENTED | IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT,
+    guard_cf_table: int = 0x14000_2000,
+    guard_cf_count: int = 16,
+    load_config_size: int = 0xA0,
     cet_compat: bool = True,
     imports: tuple[str, ...] = ("kernel32.dll", "ws2_32.dll"),
     manifest_xml: bytes | None = None,
@@ -433,10 +503,15 @@ def _build_synthetic_pe(
         body.extend(blob)
         return (sec_rva + rel, sec_raw + rel)
 
-    # 1. Load Config (0x60 bytes, DependentLoadFlags at +0x4E)
-    lc = bytearray(0x60)
+    # 1. Load Config (DependentLoadFlags @ +0x4E, CFG metadata @ +0x80..+0x94)
+    lc = bytearray(load_config_size)
     struct.pack_into("<I", lc, 0, len(lc))
-    struct.pack_into("<H", lc, 0x4E, dependent_load_flags)
+    if load_config_size >= 0x50:
+        struct.pack_into("<H", lc, 0x4E, dependent_load_flags)
+    if load_config_size >= 0x94:
+        struct.pack_into("<Q", lc, 0x80, guard_cf_table)
+        struct.pack_into("<Q", lc, 0x88, guard_cf_count)
+        struct.pack_into("<I", lc, 0x90, guard_flags)
     lc_rva, _ = alloc(bytes(lc))
 
     # 2. Debug Directory (ExDllCharacteristics)
@@ -540,6 +615,8 @@ def run_self_test() -> int:
         ("1.2.3-rc.12+abc123", "1.2.3.12"),
         ("1.2.3-alpha", "1.2.3.0"),
         ("1.2.3-beta.70000", "1.2.3.65535"),
+        ("1.2.3-beta.18446744073709551615", "1.2.3.65535"),
+        ("1.2.3-beta.18446744073709551616", "1.2.3.65535"),
     )
     for src, expected in version_cases:
         actual = cargo_version_to_win32_four_part(src)
@@ -570,6 +647,25 @@ def run_self_test() -> int:
                 "x86_64",
                 "0.2.0.5",
                 "GUARD_CF",
+            ),
+            (
+                "GUARD_CF header bit without Load Config CFG metadata",
+                _build_synthetic_pe(
+                    arch="x86_64",
+                    guard_flags=0,
+                    guard_cf_table=0,
+                    guard_cf_count=0,
+                ),
+                "x86_64",
+                "0.2.0.5",
+                "GuardFlags",
+            ),
+            (
+                "GUARD_CF header bit with truncated Load Config",
+                _build_synthetic_pe(arch="x86_64", load_config_size=0x60),
+                "x86_64",
+                "0.2.0.5",
+                "GuardFlags",
             ),
             (
                 "missing DependentLoadFlags 0x0800",
@@ -630,6 +726,32 @@ def run_self_test() -> int:
                         b"</application></compatibility>"
                         b'<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings>'
                         b'<activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>'
+                        b'<longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>'
+                        b'<dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>'
+                        b"</windowsSettings></application>"
+                        b'<trustInfo xmlns="urn:schemas-microsoft-com:asm.v2"><security><requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">'
+                        b'<requestedExecutionLevel level="asInvoker" uiAccess="false" />'
+                        b"</requestedPrivileges></security></trustInfo></assembly>"
+                    ),
+                ),
+                "x86_64",
+                "0.2.0.5",
+                "heapType",
+            ),
+            (
+                "manifest heapType in wrong 2019 namespace",
+                _build_synthetic_pe(
+                    arch="x86_64",
+                    manifest_xml=(
+                        b'<?xml version="1.0" encoding="utf-8"?>'
+                        b'<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">'
+                        b'<assemblyIdentity version="0.2.0.5" name="TotalDrop.CLI" type="win32" />'
+                        b'<compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1"><application>'
+                        b'<supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />'
+                        b"</application></compatibility>"
+                        b'<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings>'
+                        b'<activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>'
+                        b'<heapType xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">SegmentHeap</heapType>'
                         b'<longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>'
                         b'<dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>'
                         b"</windowsSettings></application>"
