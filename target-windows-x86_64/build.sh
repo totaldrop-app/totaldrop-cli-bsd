@@ -2,21 +2,41 @@
 # SPDX-FileCopyrightText: 2026 The TotalDrop Contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Windows x86_64 (`x86_64-pc-windows-msvc`) standalone CLI archive builder (ADR 0015).
-# Links the MSVC C runtime statically (`+crt-static`) so `totaldrop.exe` runs on clean
-# Windows machines without requiring `vcruntime140.dll`.
+# Windows 11 x86-64 (`x86_64-pc-windows-msvc`) standalone CLI archive builder (ADR 0015).
+# Links the MSVC C runtime statically (`+crt-static`) with MSVC CFG/CET/ASLR/DEP
+# hardening so `totaldrop.exe` runs on clean Windows machines without requiring
+# `vcruntime140.dll`. Cryptographic crates (`ring`, RustCrypto) detect AES-NI /
+# PCLMULQDQ at runtime rather than requiring static `+aes,+pclmulqdq`.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TARGET="x86_64-pc-windows-msvc"
-VERSION="${TOTALDROP_VERSION:-0.2.0-beta.5}"
+DEFAULT_VERSION="$(awk '
+  { gsub(/\r$/, "") }
+  /^\[workspace\.package\]/ { in_section = 1; next }
+  /^\[/ { in_section = 0 }
+  in_section && /^version[[:space:]]*=[[:space:]]*"/ {
+    sub(/^[^"]*"/, "")
+    sub(/".*$/, "")
+    print
+    exit
+  }
+' "${ROOT_DIR}/Cargo.toml")"
+if [ -z "${DEFAULT_VERSION}" ]; then
+  echo "error: failed to read workspace.package.version from ${ROOT_DIR}/Cargo.toml" >&2
+  exit 1
+fi
+VERSION="${TOTALDROP_VERSION:-${DEFAULT_VERSION}}"
+if [[ ! "${VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+  echo "error: invalid TOTALDROP_VERSION '${VERSION}' (expected SemVer 2.0)" >&2
+  exit 1
+fi
 ARCHIVE_STEM="totaldrop-cli-${VERSION}-${TARGET}"
 OUT_DIR="${ROOT_DIR}/dist/${TARGET}"
 
-export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
-export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
+export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static -C control-flow-guard=yes -C link-arg=/GUARD:CF -C link-arg=/DEPENDENTLOADFLAG:0x800 -C link-arg=/CETCOMPAT -C link-arg=/DYNAMICBASE -C link-arg=/HIGHENTROPYVA -C link-arg=/NXCOMPAT"
 
 echo "==> Building static-CRT CLI for ${TARGET}"
 rustup target add "${TARGET}"
@@ -36,9 +56,9 @@ cp "${ROOT_DIR}/LICENSES/"*.txt "${OUT_DIR}/${ARCHIVE_STEM}/LICENSES/"
 (
   cd "${OUT_DIR}"
   if command -v zip >/dev/null 2>&1; then
-    zip -r "${ARCHIVE_STEM}.zip" "${ARCHIVE_STEM}"
+    zip -r "${ARCHIVE_STEM}.zip" -- "${ARCHIVE_STEM}"
   else
-    powershell.exe -NoProfile -Command "Compress-Archive -Path '${ARCHIVE_STEM}' -DestinationPath '${ARCHIVE_STEM}.zip' -Force"
+    ARCHIVE_STEM="${ARCHIVE_STEM}" powershell.exe -NoProfile -NonInteractive -Command '$ErrorActionPreference = "Stop"; Compress-Archive -LiteralPath $env:ARCHIVE_STEM -DestinationPath ($env:ARCHIVE_STEM + ".zip") -Force -ErrorAction Stop'
   fi
   sha256sum "${ARCHIVE_STEM}.zip" > SHA256SUMS
 )
