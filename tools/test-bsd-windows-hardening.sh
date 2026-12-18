@@ -253,6 +253,13 @@ for rc_rel in target-freebsd-x86_64/rc.d/totaldrop target-freebsd-arm64/rc.d/tot
     if grep -q '7-harbor-rocket' "$MOCK_DAEMON_LOG" || grep -q '7-harbor-rocket' "$MOCK_ARGV_LOG"; then
       fail "$rc_rel leaked PAKE code in argv"
     fi
+    # daemon(8) must discard output with -f and never forward stderr to syslog
+    # (otherwise connecting_line leaks the PAKE transfer code to /var/log/messages).
+    grep -Eq '(^|[[:space:]])-f([[:space:]]|$)' "$MOCK_DAEMON_LOG" \
+      || fail "$rc_rel must pass -f to daemon(8) to suppress output: $(cat "$MOCK_DAEMON_LOG")"
+    if grep -Eq '(^|[[:space:]])(-S|--syslog|-T|--syslog-tag|-l|--syslog-facility|-s|--syslog-priority|-o|--output-file)([[:space:]]|$)' "$MOCK_DAEMON_LOG"; then
+      fail "$rc_rel must not pass syslog/log-file options to daemon(8): $(cat "$MOCK_DAEMON_LOG")"
+    fi
     grep -qx 'receive --yes --out /var/db/totaldrop -- -' "$MOCK_ARGV_LOG" \
       || fail "$rc_rel unexpected CLI argv: $(cat "$MOCK_ARGV_LOG")"
     grep -qx '7-harbor-rocket' "$MOCK_STDIN_LOG" \
@@ -271,10 +278,91 @@ for rc_rel in target-freebsd-x86_64/rc.d/totaldrop target-freebsd-arm64/rc.d/tot
   grep -qx 'accepted' "$MOCK_OFFER_LOG" \
     || fail "$rc_rel offer was not accepted with totaldrop_flags=--yes"
 
+  # Exercise the FreeBSD uname/stat branch explicitly using a mocked FreeBSD
+  # uname and a mocked BSD stat implementing exact FreeBSD usr.bin/stat/stat.c
+  # semantics for -f '%OMp%03OLp' and -f '%Su'.
+  FREEBSD_BIN="$TMP_DIR/freebsd-bin"
+  mkdir -p "$FREEBSD_BIN"
+  cat >"$FREEBSD_BIN/uname" <<'EOF'
+#!/bin/sh
+echo "FreeBSD"
+EOF
+  chmod +x "$FREEBSD_BIN/uname"
+  REAL_GNU_STAT="$(command -v stat)"
+  cat >"$FREEBSD_BIN/stat" <<EOF
+#!/bin/sh
+set -eu
+if [ "\${1:-}" != "-f" ]; then
+  echo "mock BSD stat: expected -f, got \${1:-}" >&2
+  exit 2
+fi
+fmt=\$2
+shift 2
+if [ "\${1:-}" = "--" ]; then
+  shift
+fi
+target=\$1
+case "\$fmt" in
+  '%OMp%03OLp')
+    oct=\$("$REAL_GNU_STAT" -c '%a' -- "\$target")
+    printf '%04d\n' "\$oct"
+    ;;
+  '%Su')
+    "$REAL_GNU_STAT" -c '%U' -- "\$target"
+    ;;
+  *)
+    echo "mock BSD stat: unexpected format '\$fmt'" >&2
+    exit 2
+    ;;
+esac
+EOF
+  chmod +x "$FREEBSD_BIN/stat"
+
+  for valid_code in "$code_600" "$code_400"; do
+    : >"$MOCK_ARGV_LOG"
+    : >"$MOCK_OFFER_LOG"
+    PATH="$FREEBSD_BIN:$PATH" totaldrop_user="$TEST_OWNER" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_code_file="$valid_code" sh "$patched" start \
+      || fail "$rc_rel failed on mocked FreeBSD stat/uname branch for $valid_code"
+    grep -qx 'accepted' "$MOCK_OFFER_LOG" \
+      || fail "$rc_rel did not accept offer on mocked FreeBSD branch"
+  done
+  for bad_code in "$code_644" "$code_640" "$code_setgid"; do
+    if PATH="$FREEBSD_BIN:$PATH" totaldrop_user="$TEST_OWNER" totaldrop_group="$TEST_GROUP" totaldrop_accept_offers="YES" totaldrop_code_file="$bad_code" sh "$patched" start 2>/dev/null; then
+      fail "$rc_rel accepted insecure mode on mocked FreeBSD branch: $bad_code"
+    fi
+  done
+  if PATH="$FREEBSD_BIN:$PATH" totaldrop_user="_totaldrop" totaldrop_group="_totaldrop" totaldrop_accept_offers="YES" totaldrop_code_file="$code_600" sh "$patched" start 2>/dev/null; then
+    fail "$rc_rel accepted owner mismatch on mocked FreeBSD branch"
+  fi
+
   pass "$rc_rel hardened"
 done
 
 # 2. Test both Windows CLI build scripts (x86_64 and arm64)
+WIN_MOCK_BIN="$TMP_DIR/win-mock-bin"
+mkdir -p "$WIN_MOCK_BIN"
+cat >"$WIN_MOCK_BIN/rustup" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat >"$WIN_MOCK_BIN/cargo" <<'EOF'
+#!/bin/sh
+set -eu
+manifest=""
+target=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --manifest-path) manifest=$2; shift 2 ;;
+    --target) target=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+root="$(dirname "$manifest")"
+mkdir -p "$root/target/$target/release"
+printf 'mock-exe\n' >"$root/target/$target/release/totaldrop.exe"
+EOF
+chmod +x "$WIN_MOCK_BIN/rustup" "$WIN_MOCK_BIN/cargo"
+
 for win_rel in target-windows-x86_64/build.sh target-windows-arm64/build.sh; do
   win_path="$REPO_ROOT/$win_rel"
   bash -n "$win_path"
@@ -287,11 +375,32 @@ for win_rel in target-windows-x86_64/build.sh target-windows-arm64/build.sh; do
   if grep -Fq 'RUSTUP_TOOLCHAIN:-stable' "$win_path"; then
     fail "$win_rel must not override rust-toolchain.toml with RUSTUP_TOOLCHAIN=stable"
   fi
+  grep -Fq 'zip -r "${ARCHIVE_STEM}.zip" -- "${ARCHIVE_STEM}"' "$win_path" \
+    || fail "$win_rel must place -- after the zip archive name for Info-ZIP 3.0 compatibility"
 
-  for bad_ver in "0.2.0'; calc.exe; '" '0.2.0$(id)' '../evil' '0.2.0/evil' 'not-a-semver' '01.02.03'; do
+  for bad_ver in "0.2.0'; calc.exe; '" '0.2.0$(id)' '../evil' '0.2.0/evil' 'not-a-semver' '01.02.03' '1.2.3-01' '1.2.3-alpha.01' '1.2.3-00'; do
     if TOTALDROP_VERSION="$bad_ver" bash "$win_path" >/dev/null 2>&1; then
       fail "$win_rel accepted malicious or non-SemVer TOTALDROP_VERSION=$bad_ver"
     fi
+  done
+
+  # Exercise valid SemVer 2.0 versions (including -0, -alpha.1, -0a, and +01)
+  # in an isolated staging repo so real Info-ZIP packaging and SHA256SUMS run end-to-end.
+  win_stage="$TMP_DIR/stage-$(echo "$win_rel" | tr '/' '_')"
+  win_dir="$(dirname "$win_rel")"
+  mkdir -p "$win_stage/$win_dir" "$win_stage/LICENSES"
+  cp "$win_path" "$win_stage/$win_rel"
+  printf '# mock readme\n' >"$win_stage/README.md"
+  printf 'GPL-3.0-or-later\n' >"$win_stage/LICENSES/GPL-3.0-or-later.txt"
+  : >"$win_stage/Cargo.toml"
+
+  for good_ver in '1.2.3-0' '1.2.3-alpha.1' '1.2.3-0a' '1.2.3+01'; do
+    PATH="$WIN_MOCK_BIN:$PATH" TOTALDROP_VERSION="$good_ver" bash "$win_stage/$win_rel" >/dev/null \
+      || fail "$win_rel rejected valid SemVer 2.0 or failed zip packaging for TOTALDROP_VERSION=$good_ver"
+    (
+      cd "$win_stage/dist/"*
+      sha256sum -c SHA256SUMS >/dev/null
+    ) || fail "$win_rel produced invalid SHA256SUMS for TOTALDROP_VERSION=$good_ver"
   done
 
   pass "$win_rel hardened"

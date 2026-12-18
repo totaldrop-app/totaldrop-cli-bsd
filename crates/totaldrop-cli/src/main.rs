@@ -443,6 +443,8 @@ async fn send(
     Ok(())
 }
 
+const MAX_CODE_LINE: usize = 256;
+
 /// Read the transfer code from the first line of `stdin` when `code == "-"`,
 /// avoiding exposing PAKE transfer codes in process argument lists (`ps auxww`).
 /// Reads byte-by-byte up to a bounded line length so any subsequent confirmation
@@ -451,7 +453,6 @@ fn read_receive_code(code: String, stdin: &mut impl std::io::Read) -> Result<Str
     if code != "-" {
         return Ok(code);
     }
-    const MAX_CODE_LINE: usize = 256;
     let mut buf = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
     loop {
@@ -462,10 +463,7 @@ fn read_receive_code(code: String, stdin: &mut impl std::io::Read) -> Result<Str
                     break;
                 }
                 if buf.len() >= MAX_CODE_LINE {
-                    return Err(totaldrop_core::Error::Code(
-                        totaldrop_proto::CodeError::BadNameplate,
-                    )
-                    .into());
+                    return Err(Failure::StdinCode(StdinCodeError::TooLong));
                 }
                 buf.push(byte[0]);
             }
@@ -473,8 +471,7 @@ fn read_receive_code(code: String, stdin: &mut impl std::io::Read) -> Result<Str
             Err(e) => return Err(totaldrop_core::Error::Io(e).into()),
         }
     }
-    let raw = String::from_utf8(buf)
-        .map_err(|_| totaldrop_core::Error::Code(totaldrop_proto::CodeError::BadNameplate))?;
+    let raw = String::from_utf8(buf).map_err(|_| Failure::StdinCode(StdinCodeError::NotUtf8))?;
     Ok(raw.trim().to_string())
 }
 
@@ -766,6 +763,14 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Shown) => ExitCode::FAILURE,
+        Err(Failure::StdinCode(e)) => {
+            eprintln!(
+                "totaldrop: {}",
+                strings_for_exit.get("cliErrInvalidCode", &[])
+            );
+            eprintln!("  ({})", e.detail());
+            ExitCode::FAILURE
+        }
         Err(Failure::Core(totaldrop_core::Error::Stopped)) => {
             eprintln!("{}", strings_for_exit.get("cliStopped", &[]));
             ExitCode::from(130)
@@ -823,10 +828,28 @@ fn error_key(e: &totaldrop_core::Error, sending: bool) -> &'static str {
     }
 }
 
+/// Failures reading a transfer code from standard input (`receive -`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdinCodeError {
+    TooLong,
+    NotUtf8,
+}
+
+impl StdinCodeError {
+    fn detail(self) -> &'static str {
+        match self {
+            StdinCodeError::TooLong => "transfer code on standard input exceeds 256 bytes",
+            StdinCodeError::NotUtf8 => "transfer code on standard input is not valid UTF-8",
+        }
+    }
+}
+
 /// How a command ends badly: an error to explain, or one already explained.
 #[derive(Debug)]
 enum Failure {
     Core(totaldrop_core::Error),
+    /// Invalid transfer code input on standard input (`receive -`).
+    StdinCode(StdinCodeError),
     /// Already printed, in the person's words.
     Shown,
 }
@@ -1164,8 +1187,7 @@ mod tests {
 
     #[test]
     fn receive_code_handles_boundaries_eintr_and_specific_errors() {
-        use super::Failure;
-        use totaldrop_proto::CodeError;
+        use super::{Failure, StdinCodeError};
 
         // Empty stdin (0 bytes -> empty trimmed string, which TransferCode::parse rejects later).
         let empty = super::read_receive_code("-".into(), &mut std::io::empty()).unwrap();
@@ -1178,19 +1200,21 @@ mod tests {
             super::read_receive_code("-".into(), &mut std::io::Cursor::new(exact)).unwrap();
         assert_eq!(got_exact.len(), 256);
 
-        // One byte over MAX_CODE_LINE (257 bytes) returns BadNameplate.
+        // One byte over MAX_CODE_LINE (257 bytes) returns StdinCodeError::TooLong.
         let over_by_one = vec![b'a'; 257];
         assert!(matches!(
             super::read_receive_code("-".into(), &mut std::io::Cursor::new(over_by_one)),
-            Err(Failure::Core(Error::Code(CodeError::BadNameplate)))
+            Err(Failure::StdinCode(StdinCodeError::TooLong))
         ));
+        assert!(StdinCodeError::TooLong.detail().contains("standard input"));
 
-        // Invalid UTF-8 returns BadNameplate.
+        // Invalid UTF-8 returns StdinCodeError::NotUtf8.
         let invalid_utf8 = vec![0xff, 0xfe, b'\n'];
         assert!(matches!(
             super::read_receive_code("-".into(), &mut std::io::Cursor::new(invalid_utf8)),
-            Err(Failure::Core(Error::Code(CodeError::BadNameplate)))
+            Err(Failure::StdinCode(StdinCodeError::NotUtf8))
         ));
+        assert!(StdinCodeError::NotUtf8.detail().contains("standard input"));
 
         // Interrupted (EINTR) is retried transparently.
         struct InterruptedOnce<'a> {

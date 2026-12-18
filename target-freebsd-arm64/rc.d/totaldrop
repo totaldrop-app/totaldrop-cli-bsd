@@ -45,9 +45,11 @@ start_cmd="${name}_start"
 
 totaldrop_file_mode()
 {
-	# FreeBSD stat uses -f '%Mp%Lp' (special + permission bits); GNU stat uses -c '%a'.
+	# FreeBSD stat(1) usr.bin/stat/stat.c: %OMp prints the octal special bits
+	# (suid/sgid/sticky) and %03OLp prints zero-padded 3-digit octal rwx bits
+	# (e.g. 0600, 0400, 2600). GNU stat uses -c '%a'.
 	if [ "$(uname -s)" = "FreeBSD" ]; then
-		stat -f '%Mp%Lp' -- "$1"
+		stat -f '%OMp%03OLp' -- "$1"
 	else
 		stat -c '%a' -- "$1"
 	fi
@@ -144,11 +146,14 @@ totaldrop_start()
 	esac
 	# Pass the transfer code via stdin ("-") from the 0600/0400 file after
 	# dropping privileges so ps(1) never exposes the PAKE code on argv.
+	# Use daemon -f (never -S or -T, which implicitly enables syslog) so
+	# CLI stderr (including the transfer-code confirmation line) is sent to
+	# /dev/null rather than world-readable syslog (/var/log/messages).
 	# Disable pathname expansion while word-splitting totaldrop_flags.
 	(
 		set -f
 		# shellcheck disable=SC2086
-		exec "${command}" -p "${pidfile}" -u "${totaldrop_user}" -S -T "${name}" -- \
+		exec "${command}" -f -p "${pidfile}" -u "${totaldrop_user}" -- \
 			/bin/sh -eu -c '
 				bin=$1
 				inbox=$2
