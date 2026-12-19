@@ -395,6 +395,7 @@ for win_rel in target-windows-x86_64/build.sh target-windows-arm64/build.sh; do
   : >"$win_stage/Cargo.toml"
 
   for good_ver in '1.2.3-0' '1.2.3-alpha.1' '1.2.3-0a' '1.2.3+01'; do
+    printf '[workspace.package]\nversion = "%s"\n' "$good_ver" >"$win_stage/Cargo.toml"
     PATH="$WIN_MOCK_BIN:$PATH" TOTALDROP_VERSION="$good_ver" bash "$win_stage/$win_rel" >/dev/null \
       || fail "$win_rel rejected valid SemVer 2.0 or failed zip packaging for TOTALDROP_VERSION=$good_ver"
     (
@@ -402,6 +403,9 @@ for win_rel in target-windows-x86_64/build.sh target-windows-arm64/build.sh; do
       sha256sum -c SHA256SUMS >/dev/null
     ) || fail "$win_rel produced invalid SHA256SUMS for TOTALDROP_VERSION=$good_ver"
   done
+  if PATH="$WIN_MOCK_BIN:$PATH" TOTALDROP_VERSION="9.9.9" bash "$win_stage/$win_rel" >/dev/null 2>&1; then
+    fail "$win_rel accepted TOTALDROP_VERSION differing from Cargo.toml workspace.package.version"
+  fi
 
   pass "$win_rel hardened"
 done
