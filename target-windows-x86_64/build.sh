@@ -13,22 +13,26 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TARGET="x86_64-pc-windows-msvc"
-DEFAULT_VERSION="$(awk '
-  { gsub(/\r$/, "") }
-  /^\[workspace\.package\]/ { in_section = 1; next }
-  /^\[/ { in_section = 0 }
-  in_section && /^version[[:space:]]*=[[:space:]]*"/ {
-    sub(/^[^"]*"/, "")
-    sub(/".*$/, "")
-    print
-    exit
-  }
-' "${ROOT_DIR}/Cargo.toml")"
-if [ -z "${DEFAULT_VERSION}" ]; then
-  echo "error: failed to read workspace.package.version from ${ROOT_DIR}/Cargo.toml" >&2
-  exit 1
+if [ -n "${TOTALDROP_VERSION:-}" ]; then
+  VERSION="${TOTALDROP_VERSION}"
+else
+  DEFAULT_VERSION="$(awk '
+    { gsub(/\r$/, "") }
+    /^\[workspace\.package\]/ { in_section = 1; next }
+    /^\[/ { in_section = 0 }
+    in_section && /^version[[:space:]]*=[[:space:]]*"/ {
+      sub(/^[^"]*"/, "")
+      sub(/".*$/, "")
+      print
+      exit
+    }
+  ' "${ROOT_DIR}/Cargo.toml")"
+  if [ -z "${DEFAULT_VERSION}" ]; then
+    echo "error: failed to read workspace.package.version from ${ROOT_DIR}/Cargo.toml" >&2
+    exit 1
+  fi
+  VERSION="${DEFAULT_VERSION}"
 fi
-VERSION="${TOTALDROP_VERSION:-${DEFAULT_VERSION}}"
 SEMVER_PRE_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
 SEMVER_RE="^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-${SEMVER_PRE_ID}(\.${SEMVER_PRE_ID})*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
 if [[ ! "${VERSION}" =~ ${SEMVER_RE} ]]; then

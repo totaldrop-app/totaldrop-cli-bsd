@@ -197,12 +197,13 @@ def parse_pe32_plus(path: Path) -> dict[str, Any]:
     guard_cf_function_count: int | None = None
     guard_flags: int | None = None
     lc_rva, lc_size = data_dir(10)
-    lc_off = rva_to_off(lc_rva) if lc_size > 0 else None
+    lc_off = rva_to_off(lc_rva) if lc_size >= 4 else None
     if lc_off is not None and lc_off + 4 <= len(data):
         lc_struct_size = struct.unpack_from("<I", data, lc_off)[0]
-        if lc_struct_size >= 0x50 and lc_off + 0x50 <= len(data):
+        lc_bound = min(lc_size, lc_struct_size)
+        if lc_bound >= 0x50 and lc_off + 0x50 <= len(data):
             dependent_load_flags = struct.unpack_from("<H", data, lc_off + 0x4E)[0]
-        if lc_struct_size >= 0x94 and lc_off + 0x94 <= len(data):
+        if lc_bound >= 0x94 and lc_off + 0x94 <= len(data):
             guard_cf_function_table = struct.unpack_from("<Q", data, lc_off + 0x80)[0]
             guard_cf_function_count = struct.unpack_from("<Q", data, lc_off + 0x88)[0]
             guard_flags = struct.unpack_from("<I", data, lc_off + 0x90)[0]
@@ -465,6 +466,7 @@ def _build_synthetic_pe(
     guard_cf_table: int = 0x14000_2000,
     guard_cf_count: int = 16,
     load_config_size: int = 0xA0,
+    load_config_dir_size: int | None = None,
     cet_compat: bool = True,
     imports: tuple[str, ...] = ("kernel32.dll", "ws2_32.dll"),
     manifest_xml: bytes | None = None,
@@ -585,7 +587,7 @@ def _build_synthetic_pe(
     struct.pack_into("<II", hdr, dd_off + 1 * 8, imp_rva, len(imp_entries))
     struct.pack_into("<II", hdr, dd_off + 2 * 8, rsrc_rva, rsrc_size)
     struct.pack_into("<II", hdr, dd_off + 6 * 8, dbg_rva, len(dbg_entry))
-    struct.pack_into("<II", hdr, dd_off + 10 * 8, lc_rva, len(lc))
+    struct.pack_into("<II", hdr, dd_off + 10 * 8, lc_rva, len(lc) if load_config_dir_size is None else load_config_dir_size)
 
     sec_hdr_off = opt_off + opt_size
     struct.pack_into(
@@ -663,6 +665,17 @@ def run_self_test() -> int:
             (
                 "GUARD_CF header bit with truncated Load Config",
                 _build_synthetic_pe(arch="x86_64", load_config_size=0x60),
+                "x86_64",
+                "0.2.0.5",
+                "GuardFlags",
+            ),
+            (
+                "GUARD_CF header bit with truncated Load Config directory size",
+                _build_synthetic_pe(
+                    arch="x86_64",
+                    load_config_size=0xA0,
+                    load_config_dir_size=0x60,
+                ),
                 "x86_64",
                 "0.2.0.5",
                 "GuardFlags",
