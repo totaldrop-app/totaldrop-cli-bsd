@@ -21,6 +21,7 @@ negative mutation detection against synthetic PE32+ binaries.
 from __future__ import annotations
 
 import argparse
+import re
 import struct
 import sys
 import tempfile
@@ -100,7 +101,8 @@ def _is_valid_win32_four_part_version(raw: str | None) -> bool:
     for part in parts:
         if not part or not part.isascii() or not part.isdigit():
             return False
-        if not (0 <= int(part) <= 0xFFFF):
+        digits = part.lstrip("0") or "0"
+        if len(digits) > 5 or not (0 <= int(digits) <= 0xFFFF):
             return False
     return True
 
@@ -118,9 +120,12 @@ def cargo_version_to_win32_four_part(pkg_version: str) -> str:
         raise ValueError(f"expected MAJOR.MINOR.PATCH in {pkg_version!r}")
     nums: list[int] = []
     for label, raw in zip(("major", "minor", "patch"), parts):
-        if not raw.isdigit():
+        if not raw or not raw.isascii() or not raw.isdigit():
             raise ValueError(f"invalid {label} component {raw!r} in {pkg_version!r}")
-        val = int(raw)
+        digits = raw.lstrip("0") or "0"
+        if len(digits) > 5:
+            raise ValueError(f"{label} component out of u16 range in {pkg_version!r}")
+        val = int(digits)
         if not (0 <= val <= 0xFFFF):
             raise ValueError(f"{label} component {val} out of u16 range in {pkg_version!r}")
         nums.append(val)
@@ -128,8 +133,9 @@ def cargo_version_to_win32_four_part(pkg_version: str) -> str:
     revision = 0
     if prerelease:
         for tok in reversed(prerelease.split(".")):
-            if tok.isdigit():
-                revision = min(int(tok), 0xFFFF)
+            if tok.isascii() and tok.isdigit():
+                digits = tok.lstrip("0") or "0"
+                revision = 0xFFFF if len(digits) > 5 else min(int(digits), 0xFFFF)
                 break
 
     return f"{nums[0]}.{nums[1]}.{nums[2]}.{revision}"
@@ -321,9 +327,10 @@ def parse_pe32_plus(path: Path) -> dict[str, Any]:
                 if cur_off is None:
                     import_errors.append(f"Delay-Import Directory descriptor #{step} is unmapped or truncated")
                     break
-                attrs, dll_name_rva, _, _, _, _, _, _ = struct.unpack_from("<IIIIIIII", data, cur_off)
-                if attrs == 0 and dll_name_rva == 0:
+                fields = struct.unpack_from("<IIIIIIII", data, cur_off)
+                if fields == (0, 0, 0, 0, 0, 0, 0, 0):
                     break
+                dll_name_rva = fields[1]
                 dll_name = read_cstr_rva(dll_name_rva)
                 if not dll_name:
                     import_errors.append(
@@ -359,7 +366,7 @@ def parse_pe32_plus(path: Path) -> dict[str, Any]:
                     cur_res = name_or_id
                 if is_subdir and depth < 2:
                     _walk_rsrc(rel, depth + 1, cur_type, cur_res)
-                elif not is_subdir and cur_type == RT_MANIFEST:
+                elif not is_subdir and depth == 2 and cur_type == RT_MANIFEST:
                     if rel + 16 <= rsrc_size:
                         leaf_off = rsrc_base + rel
                         leaf_rva, leaf_size, _, _ = struct.unpack_from("<IIII", data, leaf_off)
@@ -393,12 +400,27 @@ def _qn(namespace: str, local: str) -> str:
     return f"{{{namespace}}}{local}"
 
 
+_XML_ENCODING_RE = re.compile(rb'^\s*<\?xml\b[^>]*\bencoding\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
+
+
 def verify_manifest_xml(raw_manifest: bytes, expected_version: str | None) -> list[str]:
     """Validate the embedded Win32 application manifest XML with namespace-qualified paths."""
     errors: list[str] = []
+    raw_bytes = raw_manifest.rstrip(b"\x00")
+    if raw_bytes.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff", b"\xff\xfe", b"\xfe\xff")):
+        return ["invalid RT_MANIFEST XML: encoding must be UTF-8, found UTF-16/UTF-32 BOM"]
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        raw_bytes = raw_bytes[3:]
+    decl_match = _XML_ENCODING_RE.match(raw_bytes)
+    if decl_match is not None:
+        declared = decl_match.group(1).decode("ascii", errors="replace")
+        if declared.lower() != "utf-8":
+            return [
+                f"invalid RT_MANIFEST XML: declared encoding {_sanitize_for_terminal(declared)!r} must be 'utf-8'"
+            ]
     try:
-        text = raw_manifest.rstrip(b"\x00").decode("utf-8-sig")
-        root = ET.fromstring(text)
+        raw_bytes.decode("utf-8")
+        root = ET.fromstring(raw_bytes)
     except (UnicodeDecodeError, ET.ParseError) as exc:
         return [f"invalid RT_MANIFEST XML: {_sanitize_for_terminal(exc)}"]
 
@@ -612,6 +634,8 @@ def _build_synthetic_pe(
     truncate_section_raw_size: int | None = None,
     manifest_xml: bytes | None = None,
     manifest_resource_id: int = CREATEPROCESS_MANIFEST_RESOURCE_ID,
+    manifest_at_id_level: bool = False,
+    delay_import_nonzero_terminator: bool = False,
 ) -> bytes:
     """Construct a minimal valid PE32+ image for `--self-test` positive & negative checks."""
     machine = ARCH_TO_MACHINE[arch]
@@ -696,6 +720,14 @@ def _build_synthetic_pe(
     imp_entries.extend(b"\x00" * 20)
     imp_rva, _ = alloc(bytes(imp_entries))
 
+    # 3b. Optional Delay-Import Directory (DataDirectory[13])
+    dimp_rva = 0
+    dimp_size = 0
+    if delay_import_nonzero_terminator:
+        dimp_blob = struct.pack("<IIIIIIII", 0, 0, 0x1000, 0, 0, 0, 0, 0) + b"\x00" * 32
+        dimp_rva, _ = alloc(dimp_blob)
+        dimp_size = len(dimp_blob)
+
     # 4. Resource Directory (3 levels: type 24 -> id -> lang 1033 -> leaf)
     rsrc_rva = 0
     rsrc_size = 0
@@ -705,10 +737,15 @@ def _build_synthetic_pe(
         rsrc.extend(struct.pack("<IIHHHH", 0, 0, 0, 0, 0, 1))
         rsrc.extend(struct.pack("<II", RT_MANIFEST, 0x8000_0000 | 0x18))
         rsrc.extend(struct.pack("<IIHHHH", 0, 0, 0, 0, 0, 1))
-        rsrc.extend(struct.pack("<II", manifest_resource_id, 0x8000_0000 | 0x30))
-        rsrc.extend(struct.pack("<IIHHHH", 0, 0, 0, 0, 0, 1))
-        rsrc.extend(struct.pack("<II", 1033, 0x48))
-        rsrc.extend(struct.pack("<IIII", man_rva, len(manifest_xml), 0, 0))
+        if manifest_at_id_level:
+            # Malformed 2-level tree: ID entry points directly to data descriptor without language dir.
+            rsrc.extend(struct.pack("<II", manifest_resource_id, 0x30))
+            rsrc.extend(struct.pack("<IIII", man_rva, len(manifest_xml), 0, 0))
+        else:
+            rsrc.extend(struct.pack("<II", manifest_resource_id, 0x8000_0000 | 0x30))
+            rsrc.extend(struct.pack("<IIHHHH", 0, 0, 0, 0, 0, 1))
+            rsrc.extend(struct.pack("<II", 1033, 0x48))
+            rsrc.extend(struct.pack("<IIII", man_rva, len(manifest_xml), 0, 0))
         rsrc_rva, _ = alloc(bytes(rsrc), align=8)
         rsrc_size = len(rsrc)
 
@@ -740,6 +777,8 @@ def _build_synthetic_pe(
     struct.pack_into("<II", hdr, dd_off + 2 * 8, rsrc_rva, rsrc_size)
     struct.pack_into("<II", hdr, dd_off + 6 * 8, dbg_rva, len(dbg_entry))
     struct.pack_into("<II", hdr, dd_off + 10 * 8, lc_rva, len(lc) if load_config_dir_size is None else load_config_dir_size)
+    if dimp_rva:
+        struct.pack_into("<II", hdr, dd_off + 13 * 8, dimp_rva, dimp_size)
 
     sec_raw_size = len(body) if truncate_section_raw_size is None else truncate_section_raw_size
     sec_hdr_off = opt_off + opt_size
@@ -762,6 +801,11 @@ def _build_synthetic_pe(
     return bytes(hdr) + bytes(body)
 
 
+def _check(cond: bool, msg: str) -> None:
+    if not cond:
+        raise RuntimeError(msg)
+
+
 def run_self_test() -> int:
     """Run synthetic PE32+ positive & negative mutation tests plus version-conversion tests."""
     version_cases = (
@@ -772,10 +816,15 @@ def run_self_test() -> int:
         ("1.2.3-beta.70000", "1.2.3.65535"),
         ("1.2.3-beta.18446744073709551615", "1.2.3.65535"),
         ("1.2.3-beta.18446744073709551616", "1.2.3.65535"),
+        ("1.2.3-beta." + "9" * 4301, "1.2.3.65535"),
     )
     for src, expected in version_cases:
         actual = cargo_version_to_win32_four_part(src)
-        assert actual == expected, f"version conversion {src!r} -> {actual!r}, expected {expected!r}"
+        _check(actual == expected, f"version conversion {src!r} -> {actual!r}, expected {expected!r}")
+    _check(
+        not _is_valid_win32_four_part_version("1.2.3." + "9" * 4301),
+        "oversized 4-part version component must return False without raising",
+    )
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -785,7 +834,7 @@ def run_self_test() -> int:
             pe = tmp_path / f"valid_{arch}.exe"
             pe.write_bytes(_build_synthetic_pe(arch=arch, cet_compat=(arch == "x86_64")))
             errs, _ = verify_pe_executable(pe, arch=arch, expected_version="0.2.0.5")
-            assert not errs, f"valid {arch} synthetic PE failed: {errs}"
+            _check(not errs, f"valid {arch} synthetic PE failed: {errs}")
 
         # Negative mutation cases
         mutations: list[tuple[str, bytes, str, str | None, str]] = [
@@ -886,6 +935,13 @@ def run_self_test() -> int:
                 "unreadable or empty DLL name",
             ),
             (
+                "delay-import descriptor with nonzero module handle and zero name",
+                _build_synthetic_pe(arch="x86_64", delay_import_nonzero_terminator=True),
+                "x86_64",
+                "0.2.0.5",
+                "Delay-Import Directory descriptor #0 has an unreadable or empty DLL name",
+            ),
+            (
                 "dynamic import name with ANSI and BiDi chars escaped",
                 _build_synthetic_pe(
                     arch="x86_64",
@@ -919,6 +975,39 @@ def run_self_test() -> int:
                 "x86_64",
                 "0.2.0.5",
                 "ID 1",
+            ),
+            (
+                "RT_MANIFEST data entry placed directly at ID level",
+                _build_synthetic_pe(arch="x86_64", manifest_at_id_level=True),
+                "x86_64",
+                "0.2.0.5",
+                "RT_MANIFEST",
+            ),
+            (
+                "manifest XML declaring utf-16 over UTF-8 bytes",
+                _build_synthetic_pe(
+                    arch="x86_64",
+                    manifest_xml=(
+                        b'<?xml version="1.0" encoding="utf-16"?>'
+                        b'<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">'
+                        b'<assemblyIdentity version="0.2.0.5" name="TotalDrop.CLI" type="win32" />'
+                        b'<compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1"><application>'
+                        b'<supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />'
+                        b"</application></compatibility>"
+                        b'<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings>'
+                        b'<activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>'
+                        b'<heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>'
+                        b'<longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>'
+                        b'<dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>'
+                        b"</windowsSettings></application>"
+                        b'<trustInfo xmlns="urn:schemas-microsoft-com:asm.v2"><security><requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">'
+                        b'<requestedExecutionLevel level="asInvoker" uiAccess="false" />'
+                        b"</requestedPrivileges></security></trustInfo></assembly>"
+                    ),
+                ),
+                "x86_64",
+                "0.2.0.5",
+                "declared encoding 'utf-16' must be 'utf-8'",
             ),
             (
                 "manifest version mismatch",
@@ -1043,13 +1132,15 @@ def run_self_test() -> int:
             pe = tmp_path / f"mut_{label.replace(' ', '_')}.exe"
             pe.write_bytes(blob)
             errs, _ = verify_pe_executable(pe, arch=arch, expected_version=exp_ver)
-            assert errs, f"mutation {label!r} unexpectedly passed"
-            assert any(expected_substr in e for e in errs), (
-                f"mutation {label!r} failed with {errs!r}, expected substring {expected_substr!r}"
+            _check(bool(errs), f"mutation {label!r} unexpectedly passed")
+            _check(
+                any(expected_substr in e for e in errs),
+                f"mutation {label!r} failed with {errs!r}, expected substring {expected_substr!r}",
             )
             for err in errs:
-                assert all(unicodedata.category(ch) not in {"Cc", "Cf", "Zl", "Zp"} for ch in err), (
-                    f"unsanitized control/BiDi char in diagnostic {err!r}"
+                _check(
+                    all(unicodedata.category(ch) not in {"Cc", "Cf", "Zl", "Zp"} for ch in err),
+                    f"unsanitized control/BiDi char in diagnostic {err!r}",
                 )
 
     print(
