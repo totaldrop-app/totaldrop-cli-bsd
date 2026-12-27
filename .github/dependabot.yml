@@ -1,15 +1,13 @@
+# SPDX-FileCopyrightText: 2026 The TotalDrop Contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 version: 2
 updates:
-  - package-ecosystem: cargo
-    directory: /
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    cooldown:
-      default-days: 3
-    groups:
-      rust-dependencies:
-        patterns: ["*"]
+  # Cargo version updates are deferred until upstream totaldrop cutover completes:
+  # mirrored crates/ share Cargo.lock with totaldrop-app/totaldrop, so bumps here
+  # would duplicate review and can be overwritten on resync (sync_upstream_delta.py).
+  # Security advisories remain covered by CI cargo-deny and Dependabot alerts.
+  #
   # Actions are pinned to commit SHAs; Dependabot keeps SHA and version comments current.
   - package-ecosystem: github-actions
     directory: /
