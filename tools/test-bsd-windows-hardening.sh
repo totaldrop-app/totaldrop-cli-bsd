@@ -392,6 +392,9 @@ for win_rel in target-windows-x86_64/build.sh target-windows-arm64/build.sh; do
   cp "$win_path" "$win_stage/$win_rel"
   printf '# mock readme\n' >"$win_stage/README.md"
   printf 'GPL-3.0-or-later\n' >"$win_stage/LICENSES/GPL-3.0-or-later.txt"
+  printf 'MIT\n' >"$win_stage/LICENSES/MIT.txt"
+  printf 'Apache-2.0\n' >"$win_stage/LICENSES/Apache-2.0.txt"
+  printf 'AGPL-3.0-or-later\n' >"$win_stage/LICENSES/AGPL-3.0-or-later.txt"
   : >"$win_stage/Cargo.toml"
 
   for good_ver in '1.2.3-0' '1.2.3-alpha.1' '1.2.3-0a' '1.2.3+01'; do
@@ -402,6 +405,9 @@ for win_rel in target-windows-x86_64/build.sh target-windows-arm64/build.sh; do
       cd "$win_stage/dist/"*
       sha256sum -c SHA256SUMS >/dev/null
     ) || fail "$win_rel produced invalid SHA256SUMS for TOTALDROP_VERSION=$good_ver"
+    if zip_list="$(python3 -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$win_stage/dist/"*/*.zip)" && printf '%s\n' "$zip_list" | grep -q 'AGPL-3.0-or-later\.txt'; then
+      fail "$win_rel bundled AGPL-3.0-or-later.txt for TOTALDROP_VERSION=$good_ver"
+    fi
   done
   if PATH="$WIN_MOCK_BIN:$PATH" TOTALDROP_VERSION="9.9.9" bash "$win_stage/$win_rel" >/dev/null 2>&1; then
     fail "$win_rel accepted TOTALDROP_VERSION differing from Cargo.toml workspace.package.version"
