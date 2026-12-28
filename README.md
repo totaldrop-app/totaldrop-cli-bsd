@@ -120,5 +120,6 @@ RUSTUP_TOOLCHAIN=stable cargo test --workspace
 
 - `crates/totaldrop-cli`: **GPL-3.0-or-later**
 - `crates/totaldrop-core`, `crates/totaldrop-crypto`, `crates/totaldrop-proto`, `crates/totaldrop-l10n`: **MIT OR Apache-2.0**
+- `server/` (embedded integration-test dev-dependencies only, not linked into the `totaldrop` CLI binary): **AGPL-3.0-or-later**
 
 Full license texts are provided in `LICENSES/`.

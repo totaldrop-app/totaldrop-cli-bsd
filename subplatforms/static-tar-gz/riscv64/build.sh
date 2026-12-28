@@ -32,7 +32,7 @@ if [ "${1:-}" = "--package-staged" ]; then
     cp "$STAGE_IN/totaldrop" "$pkg_root/bin/totaldrop"
     chmod 0755 "$pkg_root/bin/totaldrop"
   fi
-  cp "$REPO_ROOT/LICENSES/"*.txt "$pkg_root/LICENSES/"
+  cp "$REPO_ROOT/LICENSES/GPL-3.0-or-later.txt" "$REPO_ROOT/LICENSES/MIT.txt" "$REPO_ROOT/LICENSES/Apache-2.0.txt" "$pkg_root/LICENSES/"
   cp "$REPO_ROOT/README.md" "$pkg_root/README.md"
   mkdir -p "$OUT_DIR"
   tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-1760000000}" --owner=0 --group=0 --numeric-owner -cf - -C "$stage_root" "totaldrop-cli-0.3.0-beta.6-riscv64" | gzip -n >"$OUT_DIR/totaldrop-cli-0.3.0-beta.6-riscv64.tar.gz"
