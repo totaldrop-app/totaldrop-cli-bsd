@@ -33,7 +33,7 @@ codesign --force --sign - "${OUT_DIR}/${ARCHIVE_STEM}/totaldrop"
 codesign -v "${OUT_DIR}/${ARCHIVE_STEM}/totaldrop"
 
 cp "${ROOT_DIR}/README.md" "${OUT_DIR}/${ARCHIVE_STEM}/README.md"
-cp "${ROOT_DIR}/LICENSES/"*.txt "${OUT_DIR}/${ARCHIVE_STEM}/LICENSES/"
+cp "${ROOT_DIR}/LICENSES/GPL-3.0-or-later.txt" "${ROOT_DIR}/LICENSES/MIT.txt" "${ROOT_DIR}/LICENSES/Apache-2.0.txt" "${OUT_DIR}/${ARCHIVE_STEM}/LICENSES/"
 
 (
   cd "${OUT_DIR}"
@@ -57,7 +57,7 @@ if [[ -f "${ARM64_BIN}" ]]; then
   codesign --force --sign - "${UNIV_DIR}/${UNIV_STEM}/totaldrop"
   codesign -v "${UNIV_DIR}/${UNIV_STEM}/totaldrop"
   cp "${ROOT_DIR}/README.md" "${UNIV_DIR}/${UNIV_STEM}/README.md"
-  cp "${ROOT_DIR}/LICENSES/"*.txt "${UNIV_DIR}/${UNIV_STEM}/LICENSES/"
+  cp "${ROOT_DIR}/LICENSES/GPL-3.0-or-later.txt" "${ROOT_DIR}/LICENSES/MIT.txt" "${ROOT_DIR}/LICENSES/Apache-2.0.txt" "${UNIV_DIR}/${UNIV_STEM}/LICENSES/"
   (
     cd "${UNIV_DIR}"
     tar -czf "${UNIV_STEM}.tar.gz" "${UNIV_STEM}"

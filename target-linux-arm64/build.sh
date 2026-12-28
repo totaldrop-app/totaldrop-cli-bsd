@@ -28,7 +28,7 @@ rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}/${ARCHIVE_STEM}/LICENSES"
 cp "${ROOT_DIR}/target/${TARGET}/release/totaldrop" "${OUT_DIR}/${ARCHIVE_STEM}/totaldrop"
 cp "${ROOT_DIR}/README.md" "${OUT_DIR}/${ARCHIVE_STEM}/README.md"
-cp "${ROOT_DIR}/LICENSES/"*.txt "${OUT_DIR}/${ARCHIVE_STEM}/LICENSES/"
+cp "${ROOT_DIR}/LICENSES/GPL-3.0-or-later.txt" "${ROOT_DIR}/LICENSES/MIT.txt" "${ROOT_DIR}/LICENSES/Apache-2.0.txt" "${OUT_DIR}/${ARCHIVE_STEM}/LICENSES/"
 
 (
   cd "${OUT_DIR}"

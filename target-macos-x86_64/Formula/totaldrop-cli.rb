@@ -8,7 +8,7 @@ class TotaldropCli < Formula
   desc "Send files straight to another device, end-to-end encrypted"
   homepage "https://totaldrop.app"
   version "0.2.0-beta.5"
-  license any_of: ["GPL-3.0-or-later", "MIT", "Apache-2.0"]
+  license all_of: ["GPL-3.0-or-later", { any_of: ["MIT", "Apache-2.0"] }]
 
   on_macos do
     url "https://github.com/totaldrop-app/totaldrop/releases/download/cli-v#{version}/totaldrop-cli-#{version}-universal-apple-darwin.tar.gz"
@@ -27,6 +27,7 @@ class TotaldropCli < Formula
 
   def install
     bin.install "totaldrop"
+    prefix.install "LICENSES"
   end
 
   test do
