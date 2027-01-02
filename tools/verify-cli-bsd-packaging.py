@@ -11,7 +11,7 @@ Validates:
   - All 9 isolated `subplatforms/*/*/RECIPE.toml` units and `.github/workflows/pkg-*.yml`
     workflows (`0.3.0-beta.6`, Node 24 `upload-artifact` v7.0.2 and
     `attest-build-provenance` v4.2.2 SHA pins)
-  - `.github/workflows/ci.yml` pinned `macos-15` runner (zero unpinned `macos-latest`, ADR 0009)
+  - `.github/workflows/ci.yml` pinned `macos-26` runner (zero unpinned `macos-latest`, ADR 0009)
   - OpenBSD `pledge(2)` / `unveil(2)` security profiles and FreeBSD `rc.d/totaldrop` scripts
 """
 
@@ -29,7 +29,7 @@ SEMVER_RE = re.compile(
     r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
 )
 EXPECTED_UNITS = 9
-EXPECTED_MACOS_RUNNER = "macos-15"
+EXPECTED_MACOS_RUNNER = "macos-26"
 EXPECTED_UPLOAD_ARTIFACT_PIN = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 EXPECTED_ATTEST_PIN = "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8"
 
@@ -59,7 +59,7 @@ def main() -> int:
     else:
         openbsd_pkgname_ver = cli_version.replace("-", "")
 
-    # 2. Check CI workflow pins macos-15 (ADR 0009)
+    # 2. Check CI workflow pins macos-26 (ADR 0009)
     ci_text = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     if "macos-latest" in ci_text:
         fail(".github/workflows/ci.yml: unpinned macos-latest violates ADR 0009")
